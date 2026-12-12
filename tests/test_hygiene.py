@@ -19,6 +19,7 @@ PATTERNS = {
     "competition domain": J([r"cover", r"ing[ _-]design|\bC\(\s*v\s*,\s*k\s*,\s*t\s*\)|live_", r"cr\b|submit_", r"queue|leader",
                              r"board|sci-", r"fi\b|sci", r"fi|cairn[ _-]comm", r"ons"]),
     "private people": J([r"(?i:harsh", r"a)|\bJo", r"hn\b"]),
+    "private project names": J([r"cairn", r"-eng|engr", r"am\b|volt", r"ron\b|cyb", r"er\b|vas", r"ko\b|\bk", r"vn"]),
     "private program": J([r"\bP", r"LE\b"]),
 }
 
@@ -32,7 +33,7 @@ def tracked_files():
 
 class HygieneTests(unittest.TestCase):
     def test_no_private_or_domain_material(self):
-        compiled = {k: re.compile(v, re.IGNORECASE if k != "private people" and k != "private program" else 0)
+        compiled = {k: re.compile(v, re.IGNORECASE if k not in ("private people", "private program") else 0)
                     for k, v in PATTERNS.items()}
         hits = []
         for f in tracked_files():

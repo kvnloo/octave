@@ -82,7 +82,9 @@ deterministic, and provably disjoint from the seeds used while tuning.
 ## 6. Adapters (`adapter.py`)
 
 `TargetAdapter`: `inspect_source`, `build`, `eval_tier_s`, `eval_tier_b`, `descriptor`, plus `name`,
-`metric`, `lower_is_better`, `axes`. octave exchanges only `bytes` and numbers with it.
+`metric`, `lower_is_better`, `axes`. octave exchanges only `bytes` and numbers with it. An adapter may also
+implement `eval_split(artifact, split, seed)` (`SplitEvaluator`) to serve certification panels, and
+`Measurement.raw` to feed a trusted reducer (see section 9).
 
 - `CommandTargetAdapter`: argv commands with `{src} {out} {artifact} {seed}` placeholders, no shell,
   timeouts, JSON object on the last stdout line. Non-zero exit, timeout, bad JSON, `ok:false` or a
@@ -126,6 +128,44 @@ by `worst` or `mean`, with an optional tolerance. Adapters report side metrics i
   `certified_constraints`, `mixture_guards`, `substitution_guards`, or `constraints_from_config` for `"constraints"` in `octave.json`.
 
 `EvidenceLedger` and `OctaveEngine` are context managers; `close()` is idempotent and rolls back an open transaction and checkpoints the WAL (PASSIVE); use after close raises `RuntimeError`.
+
+## 9. Trusted reduction, evaluation splits and certification (`reducer.py`, `splits.py`, `evidence.py`)
+
+Three additions close the gaps a self-reporting target could exploit. All are optional and fail closed.
+
+**Trusted reducer.** A target that reports its own summary metrics can forge them. With a host-owned
+`ReducerSpec(id, keys, fn, value_key)` the engine ignores `Measurement.metrics` and derives every guard
+metric from `Measurement.raw`, a tuple of `RawObservation(item_id, group_id, values)`.
+`reduce_metrics` sorts by `item_id`, runs the pure reducer and requires output keys to equal `keys` exactly;
+an exception, missing or extra key, non-finite or boolean value, duplicate or empty observation list is a
+failed evaluation, never a fallback to the adapter's numbers. Floats are compared for exact equality
+(`-0.0` is normalized to `0.0`; integers beyond 2^53 are refused). The reducer id is a stable, versioned,
+host-chosen name; bump it when `fn` changes. The receipt stores a `reducer` block (id, identity digest, and per
+tier the raw rows, `raw_digest` and reduced metrics). `admit(..., reducer=spec)` recomputes every reduction and
+requires the guard observations to equal it, so a changed summary (even by one ulp), a stripped block or a
+substituted reducer is refused. A digest shows consistency, not provenance: a target that fabricates raw rows
+needs trusted collection or independent verification on top.
+
+**Evaluation splits.** `EvalSplit` is `train | val | cert | sealed`, a dataset axis independent of the
+`tier_s`/`tier_b` evaluation tiers that guards use. `SplitManifest(split, item_ids, group_ids)` lists
+`(item, group)` pairs and has a SHA-256 `digest` over the sorted pairs. `verify_disjoint` fails closed on a
+duplicate or missing split and on any shared item id or shared source group between splits (a group overlap
+leaks even when item ids differ). `SplitPlan(tier, split, manifests)` is validated at construction. The engine
+refuses `start`, `step` and `run` on `cert` and `sealed`; receipts record `eval_split` and `manifest_digest`,
+and `admit(..., plan=plan)` requires them to match and refuses a non-optimizable split. With a plan and a
+reducer, each evaluation's raw rows must cover the split's manifest exactly.
+
+**Certification ledger.** A hidden panel is meant to be looked at once. `OctaveEngine.certify(source, panel,
+plan, seed=)` does every policy check and the build first, then `EvidenceLedger.reserve_cert` registers the
+panel (id, digest and attempt cap are pinned forever) and commits one attempt inside `BEGIN IMMEDIATE`. Only
+then does the adapter's optional `eval_split` run. When the budget (`max_cert_attempts`, default 1, shared by
+all candidates) is spent, `CertBudgetExhausted` is raised before the target is invoked. A crash after
+reservation consumes the attempt. Completion is a separate append-only row (`cert_completions`); nothing is
+updated or deleted (triggers abort both). The caller gets a `CertResult(verdict, attempts_remaining)` and
+nothing else; margins, guard names, raw digests and errors stay in the restricted ledger and must not feed
+the proposer. The tables `cert_panels`, `cert_attempts` and `cert_completions` are created with additive
+`IF NOT EXISTS` DDL, so a ledger written before this feature opens unchanged and its `evidence` rows are
+untouched; a table with an unexpected shape is refused.
 
 ## Plugging in real targets
 

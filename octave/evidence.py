@@ -233,6 +233,87 @@ CREATE TRIGGER IF NOT EXISTS evidence_no_delete BEFORE DELETE ON evidence
 """
 
 
+class CertError(Exception):
+    """A certification panel or attempt is invalid (pinned-identity mismatch, orphan completion, ...)."""
+
+
+class CertBudgetExhausted(CertError):
+    """The panel's attempt budget is spent. Raised BEFORE the target runs."""
+
+
+_HEX = frozenset("0123456789abcdef")
+
+
+def _hex64(v, what: str) -> str:
+    if not isinstance(v, str) or len(v) != 64 or not set(v) <= _HEX:
+        raise CertError(f"{what} must be a lowercase 64-char sha256 hex digest")
+    return v
+
+
+@dataclass(frozen=True)
+class CertPanel:
+    """A hidden certification panel. ``max_cert_attempts`` is shared by all candidates and pinned forever."""
+    panel_id: str
+    panel_digest: str
+    max_cert_attempts: int = 1
+
+    def __post_init__(self) -> None:
+        if not self.panel_id or not isinstance(self.panel_id, str):
+            raise CertError("panel_id must be a non-empty string")
+        _hex64(self.panel_digest, "panel_digest")
+        if isinstance(self.max_cert_attempts, bool) or not isinstance(self.max_cert_attempts, int) \
+                or self.max_cert_attempts < 1:
+            raise CertError("max_cert_attempts must be an integer >= 1")
+
+
+@dataclass(frozen=True)
+class CertResult:
+    """All a proposer ever learns about a certification: the verdict and the remaining budget."""
+    verdict: str            # "PASS" | "FAIL"
+    attempts_remaining: int
+
+
+# Additive, idempotent migration: nothing here touches the ``evidence`` table, so pre-existing ledgers open as-is.
+# Reservation (``cert_attempts``) and completion (``cert_completions``) are separate append-only rows, so a crash
+# between them leaves a consumed-but-uncertified attempt rather than a refundable one.
+_CERT_DDL = (
+    """CREATE TABLE IF NOT EXISTS cert_panels(
+      panel_id TEXT PRIMARY KEY NOT NULL CHECK(length(panel_id)>0),
+      panel_digest TEXT NOT NULL UNIQUE CHECK(length(panel_digest)=64),
+      max_cert_attempts INTEGER NOT NULL DEFAULT 1
+        CHECK(typeof(max_cert_attempts)='integer' AND max_cert_attempts>0))""",
+    """CREATE TABLE IF NOT EXISTS cert_attempts(
+      attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      panel_id TEXT NOT NULL REFERENCES cert_panels(panel_id),
+      candidate_sha256 TEXT NOT NULL CHECK(length(candidate_sha256)=64),
+      eval_split TEXT NOT NULL CHECK(eval_split='cert'),
+      spec_digest TEXT NOT NULL CHECK(length(spec_digest)=64),
+      attempt_no INTEGER NOT NULL CHECK(attempt_no>0),
+      created_at REAL NOT NULL,
+      UNIQUE(panel_id, attempt_no))""",
+    """CREATE TABLE IF NOT EXISTS cert_completions(
+      attempt_id INTEGER PRIMARY KEY REFERENCES cert_attempts(attempt_id),
+      verdict TEXT NOT NULL CHECK(verdict IN ('PASS','FAIL')),
+      raw_digest TEXT CHECK(raw_digest IS NULL OR length(raw_digest)=64),
+      receipt_json TEXT NOT NULL,
+      completed_at REAL NOT NULL) WITHOUT ROWID""",
+    """CREATE TRIGGER IF NOT EXISTS cert_budget BEFORE INSERT ON cert_attempts
+      WHEN NEW.attempt_no != 1 + (SELECT count(*) FROM cert_attempts WHERE panel_id=NEW.panel_id)
+        OR NEW.attempt_no > COALESCE((SELECT max_cert_attempts FROM cert_panels WHERE panel_id=NEW.panel_id),0)
+      BEGIN SELECT RAISE(ABORT,'invalid certification reservation'); END""",
+) + tuple(
+    f"CREATE TRIGGER IF NOT EXISTS {t}_{op[:3].lower()} BEFORE {op} ON {tbl} "
+    f"BEGIN SELECT RAISE(ABORT,'certification ledger is immutable'); END"
+    for t, tbl in (("cert_panels", "cert_panels"), ("cert_attempts", "cert_attempts"),
+                   ("cert_completions", "cert_completions")) for op in ("UPDATE", "DELETE"))
+_CERT_COLUMNS = {
+    "cert_panels": {"panel_id", "panel_digest", "max_cert_attempts"},
+    "cert_attempts": {"attempt_id", "panel_id", "candidate_sha256", "eval_split", "spec_digest", "attempt_no",
+                      "created_at"},
+    "cert_completions": {"attempt_id", "verdict", "raw_digest", "receipt_json", "completed_at"},
+}
+
+
 class EvidenceLedger:
     """SQLite WAL ledger. Rows are immutable (triggers abort UPDATE/DELETE)."""
 
@@ -243,8 +324,24 @@ class EvidenceLedger:
         self._conn = sqlite3.connect(str(path))
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA synchronous=FULL")   # a cert reservation must survive a crash
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA recursive_triggers=ON")
         self._conn.executescript(_SCHEMA)
+        self._migrate_cert()
+
+    def _migrate_cert(self) -> None:
+        """Create the certification tables if absent (pure addition), then validate any pre-existing shape."""
+        with self._conn:   # one transaction; individual executes, no implicit commits
+            for stmt in _CERT_DDL:
+                self._conn.execute(stmt)
+        for tbl, want in _CERT_COLUMNS.items():
+            have = {r[1] for r in self._conn.execute(f"PRAGMA table_info({tbl})")}
+            if have != want:
+                raise CertError(f"existing {tbl} table has an unexpected shape")
+        names = {r[0] for r in self._conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        if not {"cert_budget", "cert_panels_upd", "cert_attempts_del", "cert_completions_upd"} <= names:
+            raise CertError("certification triggers missing")
 
     @property
     def closed(self) -> bool:
@@ -325,3 +422,81 @@ class EvidenceLedger:
         if baseline_sha256:
             q, a = q + " AND baseline_sha256=?", a + (baseline_sha256,)
         return self.conn.execute(q, a).fetchone() is not None
+
+    # ------------------------------------------------------- certification
+    def reserve_cert(self, panel: CertPanel, *, candidate_sha256: str, spec_digest: str) -> int:
+        """Atomically register/verify the panel and consume one attempt. Commits BEFORE the target runs.
+
+        Raises :class:`CertBudgetExhausted` when the budget is spent and :class:`CertError` when the panel
+        id, digest or cap disagree with what is pinned. The budget is per panel across all candidates.
+        """
+        _hex64(candidate_sha256, "candidate_sha256")
+        _hex64(spec_digest, "spec_digest")
+        conn = self.conn
+        if conn.in_transaction:
+            raise CertError("cannot reserve inside an open transaction")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT panel_digest, max_cert_attempts FROM cert_panels WHERE panel_id=?",
+                               (panel.panel_id,)).fetchone()
+            if row is None:
+                try:
+                    conn.execute("INSERT INTO cert_panels(panel_id,panel_digest,max_cert_attempts) VALUES(?,?,?)",
+                                 (panel.panel_id, panel.panel_digest, panel.max_cert_attempts))
+                except sqlite3.IntegrityError:
+                    raise CertError("panel content is already registered under another panel id") from None
+            elif (row[0], row[1]) != (panel.panel_digest, panel.max_cert_attempts):
+                raise CertError("panel digest or attempt cap differs from the pinned panel")
+            used = conn.execute("SELECT count(*) FROM cert_attempts WHERE panel_id=?",
+                                (panel.panel_id,)).fetchone()[0]
+            if used >= panel.max_cert_attempts:
+                raise CertBudgetExhausted("certification budget for this panel is exhausted")
+            cur = conn.execute(
+                "INSERT INTO cert_attempts(panel_id,candidate_sha256,eval_split,spec_digest,attempt_no,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (panel.panel_id, candidate_sha256, "cert", spec_digest, used + 1, time.time()))
+            conn.commit()
+            return int(cur.lastrowid)
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+
+    def complete_cert(self, attempt_id: int, *, verdict: str, raw_digest: str | None, receipt: dict) -> CertResult:
+        """Record the single completion of a reserved attempt (never overwrites) and return the public result."""
+        if verdict not in ("PASS", "FAIL"):
+            raise CertError("verdict must be PASS or FAIL")
+        if raw_digest is not None:
+            _hex64(raw_digest, "raw_digest")
+        blob = json.dumps(receipt, sort_keys=True, default=str, allow_nan=False)
+        conn = self.conn
+        att = conn.execute("SELECT panel_id FROM cert_attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        if att is None:
+            raise CertError("no such reserved attempt")
+        try:
+            conn.execute("INSERT INTO cert_completions(attempt_id,verdict,raw_digest,receipt_json,completed_at) "
+                         "VALUES(?,?,?,?,?)", (attempt_id, verdict, raw_digest, blob, time.time()))
+            conn.commit()
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            raise CertError("attempt already completed") from None
+        return CertResult(verdict, self.cert_remaining(att["panel_id"]))
+
+    def cert_remaining(self, panel_id: str) -> int:
+        row = self.conn.execute("SELECT max_cert_attempts FROM cert_panels WHERE panel_id=?", (panel_id,)).fetchone()
+        if row is None:
+            return 0
+        used = self.conn.execute("SELECT count(*) FROM cert_attempts WHERE panel_id=?", (panel_id,)).fetchone()[0]
+        return max(0, int(row[0]) - int(used))
+
+    def cert_attempts(self, panel_id: str | None = None) -> list[sqlite3.Row]:
+        """Restricted view (reservation joined to completion). Never hand rows to a proposer."""
+        q = ("SELECT a.attempt_id, a.panel_id, p.panel_digest, a.candidate_sha256, a.eval_split, a.spec_digest, "
+             "a.attempt_no, a.created_at, c.verdict, c.raw_digest FROM cert_attempts a "
+             "JOIN cert_panels p ON p.panel_id=a.panel_id LEFT JOIN cert_completions c ON c.attempt_id=a.attempt_id")
+        if panel_id is not None:
+            return self.conn.execute(q + " WHERE a.panel_id=? ORDER BY a.attempt_id", (panel_id,)).fetchall()
+        return self.conn.execute(q + " ORDER BY a.attempt_id").fetchall()
+
+    def cert_completion(self, attempt_id: int) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM cert_completions WHERE attempt_id=?", (attempt_id,)).fetchone()
