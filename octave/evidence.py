@@ -239,14 +239,48 @@ class EvidenceLedger:
     def __init__(self, path: str | Path = ":memory:"):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path))
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.executescript(_SCHEMA)
+        self._closed = False
+        self._conn = sqlite3.connect(str(path))
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.executescript(_SCHEMA)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        if self._closed:
+            raise RuntimeError("evidence ledger is closed")
+        return self._conn
 
     def close(self) -> None:
-        self.conn.close()
+        """Roll back any open transaction, checkpoint the WAL (PASSIVE) and release the connection. Idempotent."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")  # busy readers are not a close failure
+        except sqlite3.Error:  # pragma: no cover (read-only or already broken db: still release the handle)
+            pass
+        finally:
+            self._conn.close()
+
+    def __enter__(self) -> "EvidenceLedger":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:  # last-resort release; explicit close() / `with` is the contract
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def record(self, *, candidate_sha256: str, baseline_sha256: str, octave: str, split: str,
                seed: int, metric: str, verdict: str, receipt: dict,

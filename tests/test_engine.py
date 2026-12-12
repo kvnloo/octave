@@ -23,7 +23,9 @@ class EngineBase(unittest.TestCase):
 
     def engine(self, adapter=None, **kw):
         kw.setdefault("funnel", FunnelConfig(n_blocks=12, master_seed=5))
-        return OctaveEngine(adapter or InMemoryTargetAdapter(), self.work, **kw)
+        eng = OctaveEngine(adapter or InMemoryTargetAdapter(), self.work, **kw)
+        self.addCleanup(eng.close)
+        return eng
 
 
 class StepTests(EngineBase):
@@ -218,6 +220,7 @@ class RunTests(EngineBase):
     def test_custom_ladder(self):
         lad = Ladder.logarithmic(3, prefix="T")
         e = OctaveEngine(InMemoryTargetAdapter(), self.work, ladder=lad)
+        self.addCleanup(e.close)
         self.assertEqual((e.tier_s_octave, e.tier_b_octave), ("T1", "T2"))
         e.start(enc(0, 0))
         self.assertTrue(e.step(enc(2.5, 2.5)).promoted)

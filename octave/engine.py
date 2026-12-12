@@ -13,6 +13,7 @@ from .adapter import EvaluationError, TargetAdapter
 from .admission import AdmissionError, Promoter, admit, sha256_bytes
 from .archive import Axis, Funnel, FunnelConfig, MapElitesArchive
 from .cutlist import CutList, default_cutlist
+from .guards import ConstraintSpec, check_unique, evaluate_guards, guard_receipt
 from .evidence import DecisionTSV, EvidenceLedger, INCONCLUSIVE, KEEP, REJECT
 from .timescales import DEFAULT_LADDER, Ladder, Scheduler
 
@@ -32,7 +33,7 @@ Proposer = Callable[[bytes, int, "object"], "bytes | None"]
 
 @dataclass
 class StepResult:
-    stage: str                      # cutlist | build | duplicate | tier_s | tier_b | admission
+    stage: str                      # cutlist | build | duplicate | tier_s | guard | tier_b | admission
     verdict: str
     promoted: bool = False
     candidate_sha256: str | None = None
@@ -45,8 +46,11 @@ class OctaveEngine:
     def __init__(self, adapter: TargetAdapter, workdir: str | Path, *, cutlist: CutList | None = None,
                  funnel: FunnelConfig | None = None, ladder: Ladder = DEFAULT_LADDER,
                  scheduler: Scheduler | None = None, tier_s_octave: str | None = None,
-                 tier_b_octave: str | None = None, tuning_seeds: Sequence[int] = (0,)):
+                 tier_b_octave: str | None = None, tuning_seeds: Sequence[int] = (0,),
+                 constraints: Sequence[ConstraintSpec] | None = None):
         self.adapter = adapter
+        self.constraints = check_unique(constraints if constraints is not None
+                                        else getattr(adapter, "constraints", ()))
         self.workdir = Path(workdir)
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.cutlist = cutlist if cutlist is not None else default_cutlist()
@@ -69,6 +73,17 @@ class OctaveEngine:
         self._champ_s: float | None = None
         if self.promoter.current_sha():
             self._refresh_champion()
+
+    # ------------------------------------------------------------ lifecycle
+    def close(self) -> None:
+        """Release the evidence ledger's SQLite handle. Idempotent."""
+        self.ledger.close()
+
+    def __enter__(self) -> "OctaveEngine":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     # ------------------------------------------------------------- champion
     @property
@@ -104,6 +119,9 @@ class OctaveEngine:
         (self._sources / sha).write_bytes(baseline_source)
         meas = self.adapter.eval_tier_s(b.artifact)
         self._champ_s = meas.require()
+        gres = self._guards({"tier_s": [meas.metrics]}, "tier_s")
+        if not gres.passed:
+            raise AdmissionError("baseline violates hard guards: " + ", ".join(gres.names()))
         self.promoter.bootstrap(path)
         self.archive.insert(sha, self._fitness(self._champ_s), self.adapter.descriptor(b.artifact, meas), None,
                             {"genesis": True})
@@ -118,6 +136,10 @@ class OctaveEngine:
         p = self._staging / f"artifact-{sha[:12]}"
         p.write_bytes(artifact)
         return p
+
+    def _guards(self, observations: dict, *splits: str):
+        """Judge the declared constraints whose split is in ``splits`` (fail-closed on missing evidence)."""
+        return evaluate_guards([c for c in self.constraints if c.split in splits], observations)
 
     def _fitness(self, value: float) -> float:
         return -value if self.adapter.lower_is_better else value
@@ -167,9 +189,18 @@ class OctaveEngine:
                               for r in self.ledger.rows(sha)):
             return self._finish(StepResult("duplicate", REJECT, candidate_sha256=sha, reason="already evaluated"))
         (self._sources / sha).write_bytes(source)
-        # 3. Tier-S screen
+        # 3. Tier-S screen (hard guards first: a guard breach is fatal however good the primary metric looks)
         ms = self.adapter.eval_tier_s(b.artifact)
         self.sched.charge(self.tier_s_octave, time.monotonic() - t0)
+        if ms.ok and self.constraints:
+            gs = self._guards({"tier_s": [ms.metrics]}, "tier_s")
+            if not gs.passed:
+                why = "hard guard violated: " + ", ".join(gs.names())  # names only: the proposer never sees values
+                self._log(sha, base, self.tier_s_octave, "tier_s", REJECT,
+                          {"champion": self._champ_s, "candidate": ms.value, "guards": guard_receipt(
+                              [c for c in self.constraints if c.split == "tier_s"], {"tier_s": [ms.metrics]}, gs),
+                           "reason": why}, reason=why)
+                return self._finish(StepResult("guard", REJECT, candidate_sha256=sha, reason=why))
         if not ms.ok or not self.funnel.screen(self._champ_s, ms.value):
             why = ms.detail or f"tier-S {ms.value:.6g} did not beat champion {self._champ_s:.6g}"
             self._log(sha, base, self.tier_s_octave, "tier_s", REJECT,
@@ -179,30 +210,48 @@ class OctaveEngine:
         # 4. Tier-B: interleaved ABBA/ABAB on holdout seeds, vs the live (hash-verified) champion
         t1 = time.monotonic()
         champ_art = self.champion_artifact()
+        cand_metrics: list = []
+
+        def run_candidate(seed: int) -> float:
+            m = self.adapter.eval_tier_b(b.artifact, seed)
+            v = m.require()
+            cand_metrics.append(dict(m.metrics))
+            return v
         try:
             fr = self.funnel.certify(lambda s: self.adapter.eval_tier_b(champ_art, s).require(),
-                                     lambda s: self.adapter.eval_tier_b(b.artifact, s).require(),
-                                     self.tuning_seeds)
+                                     run_candidate, self.tuning_seeds)
         except EvaluationError as e:
             self._log(sha, base, self.tier_b_octave, "tier_b", REJECT, {"error": str(e)}, reason="eval failure")
             return self._finish(StepResult("tier_b", REJECT, candidate_sha256=sha, reason="eval failure (fail-closed)"))
         self.sched.charge(self.tier_b_octave, time.monotonic() - t1)
         d = fr.decision
-        receipt = {"verdict": d.verdict, "candidate_sha256": sha, "baseline_sha256": base,
+        verdict, reasons = d.verdict, list(d.reasons)
+        receipt = {"verdict": verdict, "candidate_sha256": sha, "baseline_sha256": base,
                    "scheme": self.funnel.cfg.scheme, "seeds": fr.seeds, "tier_s": ms.value,
                    "champion_tier_s": self._champ_s, **d.to_dict()}
-        self._log(sha, base, self.tier_b_octave, "tier_b", d.verdict, receipt, seed=self.funnel.cfg.master_seed,
-                  ci=(d.ci_low, d.ci_high), reason="; ".join(d.reasons), n=d.n, mean=d.mean, p=d.p_value)
-        if d.verdict != KEEP:
-            return self._finish(StepResult("tier_b", d.verdict, candidate_sha256=sha,
-                                           reason="; ".join(d.reasons), decision=d.to_dict()))
+        stage = "tier_b"
+        if self.constraints:
+            obs = {"tier_s": [ms.metrics], "tier_b": cand_metrics}
+            gres = self._guards(obs, "tier_s", "tier_b")
+            receipt["guards"] = guard_receipt(self.constraints, obs, gres)
+            if not gres.passed:  # fail closed: a statistical KEEP never survives a hard-guard breach
+                # holdout diagnostics stay in the ledger: the proposer learns only that a hard guard was violated
+                reasons.append("hard guard violated on the holdout (details in the ledger)")
+                if verdict == KEEP:
+                    receipt["stat_verdict"], verdict, stage = KEEP, REJECT, "guard"
+                    receipt["verdict"] = REJECT
+        self._log(sha, base, self.tier_b_octave, "tier_b", verdict, receipt, seed=self.funnel.cfg.master_seed,
+                  ci=(d.ci_low, d.ci_high), reason="; ".join(reasons), n=d.n, mean=d.mean, p=d.p_value)
+        if verdict != KEEP:
+            return self._finish(StepResult(stage, verdict, candidate_sha256=sha,
+                                           reason="; ".join(reasons), decision=d.to_dict()))
         # 5. archive, 6. admission + atomic promotion, 7. ledger
         status = self.archive.insert(sha, fr.fitness, self.adapter.descriptor(b.artifact, ms), parent_sha256 or base,
                                      {"tier_s": ms.value})
         try:
             path = self._stage(sha, b.artifact)
             dec = admit(path, evidence=receipt, cutlist_report=rep, expected_sha256=sha,
-                        evidence_ref=f"tier_b:{self.funnel.cfg.master_seed}")
+                        evidence_ref=f"tier_b:{self.funnel.cfg.master_seed}", guards=self.constraints)
             self.promoter.promote(path, dec)
         except AdmissionError as e:
             self._log(sha, base, self.tier_b_octave, "admission", REJECT, {"error": str(e)}, reason=str(e))

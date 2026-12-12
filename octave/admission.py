@@ -8,7 +8,7 @@ Layout under ``root``::
     history.jsonl              append-only promote / rollback log
 
 Fail closed: a promotion needs ``KEEP`` evidence bound to this exact hash AND a passing
-cut-list report AND matching bytes. Rollback re-verifies the target hash before swapping.
+cut-list report AND matching bytes AND (when guards are declared) every hard guard re-verified. Rollback re-verifies the target hash before swapping.
 """
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
+
+from .guards import ConstraintSpec, GuardError, reverify_receipt_guards
 
 try:
     import fcntl
@@ -64,8 +67,13 @@ def _verdict_of(evidence) -> tuple[str, str | None, str | None]:
 
 
 def admit(artifact: str | Path, *, evidence: dict, cutlist_report, expected_sha256: str | None = None,
-          evidence_ref: str = "") -> AdmissionDecision:
-    """The admission gate. Raises :class:`AdmissionError` unless every condition holds."""
+          evidence_ref: str = "", guards: Sequence[ConstraintSpec] = ()) -> AdmissionDecision:
+    """The admission gate. Raises :class:`AdmissionError` unless every condition holds.
+
+    With ``guards`` the receipt's recorded observations are re-judged here against the caller's own
+    constraint set (the receipt's own ``passed`` flag is never trusted), so a hand-built KEEP receipt
+    cannot bypass a hard guard. A receipt that records a failed guard block is refused even without ``guards``.
+    """
     p = Path(artifact)
     if not p.is_file():
         raise AdmissionError(f"artifact not found: {p.name}")
@@ -81,6 +89,16 @@ def admit(artifact: str | Path, *, evidence: dict, cutlist_report, expected_sha2
         raise AdmissionError("evidence is not bound to this artifact hash")
     if not base:
         raise AdmissionError("evidence names no baseline hash")
+    block = evidence.get("guards")
+    if isinstance(block, dict) and block.get("passed") is not True:
+        raise AdmissionError("evidence records a failed hard guard")
+    if guards:
+        try:
+            res = reverify_receipt_guards(evidence, guards)
+        except GuardError as e:
+            raise AdmissionError(f"guard evidence unusable: {e}") from None
+        if not res.passed:
+            raise AdmissionError("hard guard violated: " + ", ".join(res.names()))
     return AdmissionDecision(sha, p.name, base, evidence_ref, time.time())
 
 
