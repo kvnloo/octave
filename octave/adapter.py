@@ -11,6 +11,9 @@ Contract
 * ``eval_tier_s`` is the cheap, deterministic screen (one number).
 * ``eval_tier_b`` is one holdout measurement for a seed (the engine interleaves them).
 * ``descriptor`` maps an artifact to its MAP-Elites behavior descriptor.
+* A ``Measurement`` may also carry ``metrics`` (name -> number). The engine judges them against its
+  hard :class:`~octave.guards.ConstraintSpec` guards; the primary ``value`` alone can never admit a candidate
+  that breaks a guard.
 """
 from __future__ import annotations
 
@@ -52,6 +55,7 @@ class Measurement:
     value: float = float("nan")
     descriptor: Mapping[str, Any] = field(default_factory=dict)
     detail: str = ""
+    metrics: Mapping[str, float] = field(default_factory=dict)   # side metrics that hard guards judge
 
     def require(self) -> float:
         if not self.ok or not math.isfinite(self.value):
@@ -85,6 +89,13 @@ def parse_json_line(stdout: str) -> dict:
     raise ValueError("no output")
 
 
+def _numeric_metrics(raw) -> dict[str, float]:
+    """Keep only real numbers; anything else is dropped so a guard on it fails closed as 'missing'."""
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
 class CommandTargetAdapter:
     """Wrap any build and bench commands (shell, Python, C++, Metal, a cloud job).
 
@@ -93,7 +104,8 @@ class CommandTargetAdapter:
 
     * build: exit 0; the artifact is the ``{out}`` file if written, else the source.
     * tier_s / tier_b: exit 0 and the last stdout line is JSON ``{"value": <number>,
-      "descriptor": {...}}`` (``"ok": false`` or a non-finite value fails closed).
+      "descriptor": {...}, "metrics": {"name": <number>, ...}}`` (``"ok": false`` or a non-finite
+      value fails closed; ``metrics`` feeds hard guards and is optional).
     """
 
     def __init__(self, *, tier_s: Sequence[str], tier_b: Sequence[str], build: Sequence[str] | None = None,
@@ -141,7 +153,7 @@ class CommandTargetAdapter:
                 return Measurement(False, detail=f"{type(e).__name__}")
             if obj.get("ok", True) is not True or not math.isfinite(val):
                 return Measurement(False, detail="bench reported failure or non-finite value")
-            return Measurement(True, val, dict(obj.get("descriptor", {})))
+            return Measurement(True, val, dict(obj.get("descriptor", {})), metrics=_numeric_metrics(obj.get("metrics")))
 
     def eval_tier_s(self, artifact: bytes) -> Measurement:
         return self._measure(self._s, artifact, 0)

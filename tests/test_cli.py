@@ -45,6 +45,23 @@ class CliTests(unittest.TestCase):
         self.assertEqual(json.loads(out)["champion"], st["promotions"][-2])
         self.assertEqual(json.loads(run("status", self.work)[1])["champion"], st["promotions"][-2])
 
+    def test_config_constraints_are_loaded_and_bad_ones_are_a_clean_error(self):
+        self.assertEqual(run("init", self.work, "--demo")[0], 0)
+        cfg = Path(self.work, "octave.json")
+        c = json.loads(cfg.read_text())
+        c["constraints"] = [{"preset": "kernel", "params": {"p99_ms": 2.0}}]
+        cfg.write_text(json.dumps(c))
+        from octave.cli import build
+        eng, _ = build(Path(self.work))
+        with eng:
+            self.assertEqual([s.name for s in eng.constraints], ["p99_latency", "memory", "mismatches"])
+            self.assertEqual(eng.constraints[0].bound, 2.0)
+        c["constraints"] = [{"preset": "nope"}]
+        cfg.write_text(json.dumps(c))
+        code, _, err = run("status", self.work)
+        self.assertEqual(code, 2)
+        self.assertIn("error", err)
+
     def test_init_refuses_to_overwrite(self):
         self.assertEqual(run("init", self.work, "--demo")[0], 0)
         code, _, err = run("init", self.work, "--demo")

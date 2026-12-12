@@ -14,6 +14,7 @@ from .admission import AdmissionError
 from .archive import Axis, FunnelConfig
 from .cutlist import CutList, CutListError, default_cutlist
 from .engine import OctaveEngine
+from .presets import constraints_from_config
 
 CONFIG = "octave.json"
 DEMO_CONFIG = {"adapter": "memory", "metric": "objective", "lower_is_better": True,
@@ -71,7 +72,8 @@ def build(work: Path):
             timeout_s=float(cfg.get("timeout_s", 300)), cwd=cfg.get("cwd") or str(work))
         proposer = CommandProposer(cfg["proposer"]) if cfg.get("proposer") else None
     eng = OctaveEngine(adapter, work, cutlist=_load_cutlist(work), funnel=FunnelConfig(**cfg.get("funnel", {})),
-                       tuning_seeds=cfg.get("tuning_seeds", [0]))
+                       tuning_seeds=cfg.get("tuning_seeds", [0]),
+                       constraints=constraints_from_config(cfg.get("constraints")))
     return eng, proposer
 
 
@@ -91,7 +93,8 @@ def cmd_init(a) -> int:
               "next": f"edit {CONFIG}, then: python3 -m octave init {work} --baseline FILE (or add --demo)"})
         return 0
     eng, _ = build(work)
-    sha = eng.start(baseline)
+    with eng:
+        sha = eng.start(baseline)
     _out({"initialized": str(work), "started": True, "champion": sha})
     return 0
 
@@ -105,25 +108,29 @@ def cmd_check(a) -> int:
 
 def cmd_run(a) -> int:
     eng, proposer = build(Path(a.dir))
-    if not eng.started:
-        raise ConfigError("not started: run `init --baseline FILE` first")
-    if proposer is None:
-        raise ConfigError("no proposer configured")
-    res = eng.run(proposer, a.iterations)
-    _out({"iterations": len(res), "promoted": sum(r.promoted for r in res),
-          "stages": {s: sum(r.stage == s for r in res) for s in sorted({r.stage for r in res})}, "status": eng.status()})
+    with eng:
+        if not eng.started:
+            raise ConfigError("not started: run `init --baseline FILE` first")
+        if proposer is None:
+            raise ConfigError("no proposer configured")
+        res = eng.run(proposer, a.iterations)
+        _out({"iterations": len(res), "promoted": sum(r.promoted for r in res),
+              "stages": {s: sum(r.stage == s for r in res) for s in sorted({r.stage for r in res})},
+              "status": eng.status()})
     return 0
 
 
 def cmd_status(a) -> int:
     eng, _ = build(Path(a.dir))
-    _out(eng.status())
+    with eng:
+        _out(eng.status())
     return 0
 
 
 def cmd_rollback(a) -> int:
     eng, _ = build(Path(a.dir))
-    _out({"champion": eng.rollback()})
+    with eng:
+        _out({"champion": eng.rollback()})
     return 0
 
 

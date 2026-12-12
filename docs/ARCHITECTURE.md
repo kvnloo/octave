@@ -97,20 +97,43 @@ deterministic, and provably disjoint from the seeds used while tuning.
 1. cut-list on source and flags (REJECT logged, nothing built);
 2. build (failure logged);
 3. duplicate check against the ledger;
-4. Tier-S screen against the champion (REJECT logged);
+4. Tier-S guards, then the Tier-S screen against the champion (REJECT logged);
 5. Tier-B interleaved holdout against the hash-verified champion (any evaluation error is REJECT);
 6. on KEEP: archive insert, `admit`, `Promoter.promote`, write-back, ledger row;
 7. scheduler bookkeeping (win resets the search octave, a miss may escalate it).
 
 Every stage that decides something writes a ledger row and a TSV line. The engine resumes from disk.
 
+## 8. Hard guards (`guards.py`, `presets.py`)
+
+A single scalar cannot protect side constraints, so a candidate may also be judged on named
+constraints. A `ConstraintSpec` is `metric op bound` on a split (`tier_s` or `tier_b`), aggregated
+by `worst` or `mean`, with an optional tolerance. Adapters report side metrics in
+`Measurement.metrics` (command adapters: a numeric `metrics` object in the JSON line).
+
+* **Fail closed.** A missing, NaN, infinite, boolean or non-numeric observation fails the guard.
+  An empty spec set passes; a declared guard never passes without evidence.
+* **Any hard guard blocks.** The engine checks Tier-S guards before the screen and Tier-B guards
+  after the statistical verdict. A primary-metric KEEP that breaks a guard becomes a REJECT at stage
+  `guard`; the receipt keeps `stat_verdict` for audit.
+* **Anti-Goodhart.** Guards read Tier-B holdout seeds disjoint from tuning seeds. The proposer is
+  shown only the names of failed Tier-S guards and nothing but "guard violated" for the holdout;
+  observed values, margins and holdout guard names go to the ledger.
+* **Re-verified at admission.** The receipt freezes the spec digest and the observations.
+  `admit(..., guards=specs)` re-judges them under the caller's own specs and never trusts the
+  receipt's own `passed` flag.
+* **Presets.** `kernel_constraints` (latency p99, memory, greedy mismatches), `leakage_constraints`,
+  `certified_constraints`, `mixture_guards`, `substitution_guards`, or `constraints_from_config` for `"constraints"` in `octave.json`.
+
+`EvidenceLedger` and `OctaveEngine` are context managers; `close()` is idempotent and rolls back an open transaction and checkpoints the WAL (PASSIVE); use after close raises `RuntimeError`.
+
 ## Plugging in real targets
 
 | Target | Adapter shape |
 |---|---|
-| Compiled or Metal kernels (engram, `voltron_mlx_fast`) | `CommandTargetAdapter`: build command compiles the source variant, Tier-S checks bit-exactness and a short timing, Tier-B runs the full seeded benchmark. Use `bitexact_rules()` plus `introspection_rules()`; axes such as tile size and vector width. |
-| Cache cartridges (P2) | Source is the cartridge recipe, build packs it, Tier-S is a small replay for hit-rate and latency, Tier-B is the seeded workload replay. Ladder: O1 recipe tweak, O2 certify, O3 re-baseline per model, O4 redesign the cartridge format. |
-| cairn-engine | Keep its domain solvers where they are. Write a thin adapter in that repo that shells out to its existing build and bench, and import octave for the gate, ledger and promotion. Its existing cut-list, MAP-Elites and admission code then become octave configuration. |
+| Compiled or GPU/Metal kernels | `CommandTargetAdapter`: build command compiles the source variant, Tier-S checks bit-exactness and a short timing, Tier-B runs the full seeded benchmark. Use `bitexact_rules()` plus `introspection_rules()`; axes such as tile size and vector width. |
+| Adapter / cache overlays | Source is the overlay or policy recipe, build packs it, Tier-S is a small replay for hit-rate, latency and leakage guards, Tier-B is the seeded workload replay. Ladder: O1 recipe tweak, O2 certify, O3 re-baseline per model, O4 redesign the format. |
+| Combinatorial / scientific solvers | Keep domain solvers in their own repo. Write a thin adapter that shells out to existing build and bench scripts, and import octave for the gate, ledger and promotion. Existing cut-lists, MAP-Elites and admission policies become octave configuration. |
 
 ## Non-goals
 

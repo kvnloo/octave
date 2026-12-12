@@ -130,6 +130,7 @@ class LedgerTests(unittest.TestCase):
 
     def test_record_is_idempotent_and_conflicts_loudly(self):
         led = EvidenceLedger()
+        self.addCleanup(led.close)
         a = led.record(**self.row())
         self.assertEqual(a, led.record(**self.row()))
         self.assertEqual(led.count(), 1)
@@ -142,6 +143,7 @@ class LedgerTests(unittest.TestCase):
 
     def test_rows_are_immutable(self):
         led = EvidenceLedger()
+        self.addCleanup(led.close)
         led.record(**self.row())
         with self.assertRaises(sqlite3.DatabaseError):
             led.conn.execute("UPDATE evidence SET verdict='REJECT'")
@@ -151,6 +153,7 @@ class LedgerTests(unittest.TestCase):
 
     def test_validation(self):
         led = EvidenceLedger()
+        self.addCleanup(led.close)
         with self.assertRaises(ValueError):
             led.record(**self.row(verdict="MAYBE"))
         with self.assertRaises(ValueError):
@@ -166,7 +169,8 @@ class LedgerTests(unittest.TestCase):
             mode = led.conn.execute("PRAGMA journal_mode").fetchone()[0]
             led.close()
             self.assertEqual(mode.lower(), "wal")
-            self.assertEqual(EvidenceLedger(p).count(), 1)
+            with EvidenceLedger(p) as again:
+                self.assertEqual(again.count(), 1)
 
 
 class TSVTests(unittest.TestCase):
