@@ -1,0 +1,17 @@
+"""octave: logarithmic multi-timescale AutoKernel optimization engine (stdlib only).
+
+Cut-List gating, ABBA evidence ledgers, MAP-Elites archive and SHA-256 atomic admission,
+for any target that implements :class:`TargetAdapter`.
+"""
+from .adapter import (BuildResult, CommandProposer, CommandTargetAdapter, EvaluationError, InMemoryTargetAdapter,
+                      Inspection, Measurement, PerturbProposer, TargetAdapter)
+from .admission import AdmissionDecision, AdmissionError, Promoter, TamperError, admit, sha256_bytes, sha256_file
+from .archive import Axis, Funnel, FunnelConfig, MapElitesArchive, holdout_seeds
+from .cutlist import CutList, CutListError, CutListViolation, CutReport, Rule, Violation, default_cutlist
+from .engine import OctaveEngine, StepResult
+from .evidence import (INCONCLUSIVE, KEEP, REJECT, Decision, DecisionTSV, EvidenceLedger, LedgerConflict, decide,
+                       interleaved_run, paired_bootstrap_ci, sign_test_pvalue)
+from .timescales import DEFAULT_LADDER, Ladder, Octave, Scheduler, WriteBack, default_ladder
+
+__version__ = "0.1.0"
+__all__ = [n for n in dir() if not n.startswith("_")]

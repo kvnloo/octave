@@ -1,0 +1,249 @@
+"""OctaveEngine: cut-list -> build -> Tier-S -> ABBA Tier-B -> archive -> admission -> ledger."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Sequence
+
+from .adapter import EvaluationError, TargetAdapter
+from .admission import AdmissionError, Promoter, admit, sha256_bytes
+from .archive import Axis, Funnel, FunnelConfig, MapElitesArchive
+from .cutlist import CutList, default_cutlist
+from .evidence import DecisionTSV, EvidenceLedger, INCONCLUSIVE, KEEP, REJECT
+from .timescales import DEFAULT_LADDER, Ladder, Scheduler
+
+def _clean(x):
+    """JSON-safe copy: non-finite floats become None so receipts always serialize."""
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: _clean(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_clean(v) for v in x]
+    return x
+
+
+Proposer = Callable[[bytes, int, "object"], "bytes | None"]
+
+
+@dataclass
+class StepResult:
+    stage: str                      # cutlist | build | duplicate | tier_s | tier_b | admission
+    verdict: str
+    promoted: bool = False
+    candidate_sha256: str | None = None
+    reason: str = ""
+    decision: dict | None = None
+    archive_status: str | None = None
+
+
+class OctaveEngine:
+    def __init__(self, adapter: TargetAdapter, workdir: str | Path, *, cutlist: CutList | None = None,
+                 funnel: FunnelConfig | None = None, ladder: Ladder = DEFAULT_LADDER,
+                 scheduler: Scheduler | None = None, tier_s_octave: str | None = None,
+                 tier_b_octave: str | None = None, tuning_seeds: Sequence[int] = (0,)):
+        self.adapter = adapter
+        self.workdir = Path(workdir)
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        self.cutlist = cutlist if cutlist is not None else default_cutlist()
+        self.funnel = Funnel(funnel or FunnelConfig(), adapter.lower_is_better)
+        self.ladder = ladder
+        self.sched = scheduler or Scheduler(ladder)
+        octs = list(ladder)
+        self.tier_s_octave = tier_s_octave or octs[min(1, len(octs) - 1)].name
+        self.tier_b_octave = tier_b_octave or octs[min(2, len(octs) - 1)].name
+        self.level = self.tier_s_octave
+        self.tuning_seeds = tuple(tuning_seeds)
+        self.promoter = Promoter(self.workdir / "champion")
+        self.ledger = EvidenceLedger(self.workdir / "evidence.db")
+        self.tsv = DecisionTSV(self.workdir / "decision.tsv")
+        self.archive = MapElitesArchive(adapter.axes, path=self.workdir / "archive.json")
+        self._sources = self.workdir / "sources"
+        self._sources.mkdir(exist_ok=True)
+        self._staging = self.workdir / "staging"
+        self._staging.mkdir(exist_ok=True)
+        self._champ_s: float | None = None
+        if self.promoter.current_sha():
+            self._refresh_champion()
+
+    # ------------------------------------------------------------- champion
+    @property
+    def started(self) -> bool:
+        return self.promoter.current_sha() is not None
+
+    def champion_sha(self) -> str:
+        sha = self.promoter.current_sha()
+        if sha is None:
+            raise AdmissionError("engine not started; call start(baseline_source)")
+        return sha
+
+    def champion_artifact(self) -> bytes:
+        return self.promoter.verify_release(self.champion_sha()).read_bytes()  # hash-verified every read
+
+    def champion_source(self) -> bytes:
+        return (self._sources / self.champion_sha()).read_bytes()
+
+    def _refresh_champion(self) -> None:
+        self._champ_s = self.adapter.eval_tier_s(self.champion_artifact()).require()
+
+    def start(self, baseline_source: bytes) -> str:
+        if self.started:
+            raise AdmissionError("engine already started")
+        rep = self.cutlist.check(*self._inspect(baseline_source))
+        if not rep.passed:
+            raise AdmissionError("baseline violates the cut-list: " + ", ".join(v.rule_id for v in rep.violations))
+        b = self.adapter.build(baseline_source)
+        if not b.ok:
+            raise AdmissionError("baseline failed to build")
+        sha = sha256_bytes(b.artifact)
+        path = self._stage(sha, b.artifact)
+        (self._sources / sha).write_bytes(baseline_source)
+        meas = self.adapter.eval_tier_s(b.artifact)
+        self._champ_s = meas.require()
+        self.promoter.bootstrap(path)
+        self.archive.insert(sha, self._fitness(self._champ_s), self.adapter.descriptor(b.artifact, meas), None,
+                            {"genesis": True})
+        return sha
+
+    # ------------------------------------------------------------- helpers
+    def _inspect(self, source: bytes):
+        i = self.adapter.inspect_source(source)
+        return i.text, i.flags
+
+    def _stage(self, sha: str, artifact: bytes) -> Path:
+        p = self._staging / f"artifact-{sha[:12]}"
+        p.write_bytes(artifact)
+        return p
+
+    def _fitness(self, value: float) -> float:
+        return -value if self.adapter.lower_is_better else value
+
+    def _log(self, cand: str, base: str, octave: str, split: str, verdict: str, receipt: dict,
+             seed: int = 0, ci: tuple[float, float] | None = None, reason: str = "", n: int = 0,
+             mean: float | str = "", p: float | str = "") -> None:
+        lo, hi = (_clean(ci[0]), _clean(ci[1])) if ci else (None, None)
+        self.ledger.record(candidate_sha256=cand, baseline_sha256=base, octave=octave, split=split, seed=seed,
+                           metric=self.adapter.metric, verdict=verdict, receipt=_clean(receipt),
+                           ci_low=lo, ci_high=hi)
+        self.tsv.append(candidate_sha256=cand, baseline_sha256=base, octave=octave, split=split, seed=seed,
+                        metric=self.adapter.metric, n=n, mean=mean, ci_low=ci[0] if ci else "",
+                        ci_high=ci[1] if ci else "", p_value=p, verdict=verdict, reason=reason)
+
+    def _finish(self, res: StepResult) -> StepResult:
+        """Scheduler bookkeeping: a promotion resets the search octave, a miss may escalate it."""
+        if res.promoted:
+            self.sched.record(self.level, True)
+            self.level = self.tier_s_octave
+        else:
+            up = self.sched.record(self.level, False)
+            if up is not None:
+                self.level = up.name
+        return res
+
+    # ----------------------------------------------------------------- step
+    def step(self, source: bytes, parent_sha256: str | None = None) -> StepResult:
+        base = self.champion_sha()
+        src_sha = sha256_bytes(source)
+        t0 = time.monotonic()
+        self.sched.begin_cycle(self.tier_s_octave)
+        # 1. cut-list (before any compile or benchmark spend)
+        rep = self.cutlist.check(*self._inspect(source))
+        if not rep.passed:
+            self._log(src_sha, base, self.tier_s_octave, "cutlist", REJECT, rep.to_dict(),
+                      reason=",".join(v.rule_id for v in rep.violations))
+            return self._finish(StepResult("cutlist", REJECT, candidate_sha256=src_sha,
+                                           reason=",".join(v.rule_id for v in rep.violations)))
+        # 2. build
+        b = self.adapter.build(source)
+        if not b.ok:
+            self._log(src_sha, base, self.tier_s_octave, "build", REJECT, {"log": b.log[-200:]}, reason="build failed")
+            return self._finish(StepResult("build", REJECT, candidate_sha256=src_sha, reason="build failed"))
+        sha = sha256_bytes(b.artifact)
+        if sha == base or any(r["baseline_sha256"] == base and r["split"] in ("tier_s", "tier_b")
+                              for r in self.ledger.rows(sha)):
+            return self._finish(StepResult("duplicate", REJECT, candidate_sha256=sha, reason="already evaluated"))
+        (self._sources / sha).write_bytes(source)
+        # 3. Tier-S screen
+        ms = self.adapter.eval_tier_s(b.artifact)
+        self.sched.charge(self.tier_s_octave, time.monotonic() - t0)
+        if not ms.ok or not self.funnel.screen(self._champ_s, ms.value):
+            why = ms.detail or f"tier-S {ms.value:.6g} did not beat champion {self._champ_s:.6g}"
+            self._log(sha, base, self.tier_s_octave, "tier_s", REJECT,
+                      {"champion": self._champ_s, "candidate": ms.value if ms.ok else None, "reason": why},
+                      reason=why)
+            return self._finish(StepResult("tier_s", REJECT, candidate_sha256=sha, reason=why))
+        # 4. Tier-B: interleaved ABBA/ABAB on holdout seeds, vs the live (hash-verified) champion
+        t1 = time.monotonic()
+        champ_art = self.champion_artifact()
+        try:
+            fr = self.funnel.certify(lambda s: self.adapter.eval_tier_b(champ_art, s).require(),
+                                     lambda s: self.adapter.eval_tier_b(b.artifact, s).require(),
+                                     self.tuning_seeds)
+        except EvaluationError as e:
+            self._log(sha, base, self.tier_b_octave, "tier_b", REJECT, {"error": str(e)}, reason="eval failure")
+            return self._finish(StepResult("tier_b", REJECT, candidate_sha256=sha, reason="eval failure (fail-closed)"))
+        self.sched.charge(self.tier_b_octave, time.monotonic() - t1)
+        d = fr.decision
+        receipt = {"verdict": d.verdict, "candidate_sha256": sha, "baseline_sha256": base,
+                   "scheme": self.funnel.cfg.scheme, "seeds": fr.seeds, "tier_s": ms.value,
+                   "champion_tier_s": self._champ_s, **d.to_dict()}
+        self._log(sha, base, self.tier_b_octave, "tier_b", d.verdict, receipt, seed=self.funnel.cfg.master_seed,
+                  ci=(d.ci_low, d.ci_high), reason="; ".join(d.reasons), n=d.n, mean=d.mean, p=d.p_value)
+        if d.verdict != KEEP:
+            return self._finish(StepResult("tier_b", d.verdict, candidate_sha256=sha,
+                                           reason="; ".join(d.reasons), decision=d.to_dict()))
+        # 5. archive, 6. admission + atomic promotion, 7. ledger
+        status = self.archive.insert(sha, fr.fitness, self.adapter.descriptor(b.artifact, ms), parent_sha256 or base,
+                                     {"tier_s": ms.value})
+        try:
+            path = self._stage(sha, b.artifact)
+            dec = admit(path, evidence=receipt, cutlist_report=rep, expected_sha256=sha,
+                        evidence_ref=f"tier_b:{self.funnel.cfg.master_seed}")
+            self.promoter.promote(path, dec)
+        except AdmissionError as e:
+            self._log(sha, base, self.tier_b_octave, "admission", REJECT, {"error": str(e)}, reason=str(e))
+            return self._finish(StepResult("admission", REJECT, candidate_sha256=sha, reason=str(e),
+                                           decision=d.to_dict(), archive_status=status))
+        self._champ_s = ms.value
+        if self.tier_b_octave != self.tier_s_octave:  # slow-octave win becomes the fast octave's baseline
+            wb = self.sched.write_back(self.tier_b_octave, self.tier_s_octave, sha, "champion_baseline", receipt_ref(receipt))
+            self.sched.ack(wb)
+        self._log(sha, base, self.tier_b_octave, "admission", KEEP, {"promoted": True, "archive": status},
+                  reason="promoted")
+        return self._finish(StepResult("admission", KEEP, True, sha, "promoted", d.to_dict(), status))
+
+    # ------------------------------------------------------------------ run
+    def run(self, proposer: Proposer, iterations: int,
+            on_step: Callable[[int, StepResult], None] | None = None) -> list[StepResult]:
+        out = []
+        for i in range(iterations):
+            src = proposer(self.champion_source(), i, self.ladder.get(self.level))
+            if src is None:
+                r = self._finish(StepResult("build", REJECT, reason="proposer returned nothing"))
+            else:
+                r = self.step(src)
+            out.append(r)
+            if on_step:
+                on_step(i, r)
+        return out
+
+    def rollback(self) -> str:
+        sha = self.promoter.rollback()
+        self._refresh_champion()
+        self.tsv.append(candidate_sha256=sha, baseline_sha256=sha, octave=self.tier_b_octave, split="rollback",
+                        seed=0, metric=self.adapter.metric, verdict=REJECT, reason="rollback to previous champion")
+        return sha
+
+    def status(self) -> dict:
+        return {"champion": self.promoter.current_sha(), "promotions": self.promoter.stack(),
+                "ledger_rows": self.ledger.count(), "verdicts": self.ledger.verdict_counts(),
+                "archive_cells": self.archive.coverage(), "archive_best": self.archive.best(),
+                "level": self.level, "champion_tier_s": self._champ_s}
+
+
+def receipt_ref(receipt: dict) -> str:
+    return hashlib.sha256(json.dumps(receipt, sort_keys=True, default=str).encode()).hexdigest()[:16]
