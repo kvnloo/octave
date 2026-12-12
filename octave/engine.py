@@ -9,12 +9,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
-from .adapter import EvaluationError, TargetAdapter
+from .adapter import EvaluationError, Measurement, TargetAdapter
 from .admission import AdmissionError, Promoter, admit, sha256_bytes
 from .archive import Axis, Funnel, FunnelConfig, MapElitesArchive
 from .cutlist import CutList, default_cutlist
-from .guards import ConstraintSpec, check_unique, evaluate_guards, guard_receipt
-from .evidence import DecisionTSV, EvidenceLedger, INCONCLUSIVE, KEEP, REJECT
+from .guards import ConstraintSpec, check_unique, evaluate_guards, guard_receipt, specs_sha256
+from .evidence import (CertBudgetExhausted, CertError, CertPanel, CertResult, DecisionTSV, EvidenceLedger,
+                       INCONCLUSIVE, KEEP, REJECT)
+from ._canon import canon_json, sha256_text
+from .reducer import RawObservation, ReducerError, ReducerSpec, raw_digest, reduce_metrics
+from .splits import OPTIMIZABLE, EvalSplit, SplitPlan, SplitPolicyError, verify_disjoint
 from .timescales import DEFAULT_LADDER, Ladder, Scheduler
 
 def _clean(x):
@@ -47,8 +51,12 @@ class OctaveEngine:
                  funnel: FunnelConfig | None = None, ladder: Ladder = DEFAULT_LADDER,
                  scheduler: Scheduler | None = None, tier_s_octave: str | None = None,
                  tier_b_octave: str | None = None, tuning_seeds: Sequence[int] = (0,),
-                 constraints: Sequence[ConstraintSpec] | None = None):
+                 constraints: Sequence[ConstraintSpec] | None = None, reducer: ReducerSpec | None = None,
+                 split_plan: SplitPlan | None = None, eval_split: EvalSplit | str = EvalSplit.TRAIN):
         self.adapter = adapter
+        self.reducer = reducer
+        self.plan = split_plan
+        self.eval_split = EvalSplit(split_plan.split if split_plan is not None else eval_split)
         self.constraints = check_unique(constraints if constraints is not None
                                         else getattr(adapter, "constraints", ()))
         self.workdir = Path(workdir)
@@ -105,7 +113,31 @@ class OctaveEngine:
     def _refresh_champion(self) -> None:
         self._champ_s = self.adapter.eval_tier_s(self.champion_artifact()).require()
 
+    def _require_optimizable(self) -> None:
+        """``sealed`` is never evaluated and ``cert`` only through :meth:`certify`; neither feeds the search loop."""
+        if self.eval_split not in OPTIMIZABLE:
+            raise SplitPolicyError(f"optimization is not allowed on the {self.eval_split.value} split")
+
+    def _trusted(self, m: Measurement, plan: SplitPlan | None) -> tuple[dict, dict | None]:
+        """Metrics the guards may judge. With a reducer they come ONLY from the host reduction of ``m.raw``."""
+        if self.reducer is None:
+            return dict(m.metrics), None
+        try:
+            if not m.ok or m.raw is None:
+                raise ReducerError("measurement carries no raw observations")
+            obs = tuple(m.raw)
+            if plan is not None and sorted((o.item_id, o.group_id) for o in obs) != list(plan.manifest().pairs()):
+                raise ReducerError("raw observations do not cover the declared split exactly")
+            metrics = reduce_metrics(obs, self.reducer)
+            vk = self.reducer.value_key
+            if vk is not None and not (isinstance(m.value, (int, float)) and m.value == metrics[vk]):
+                raise ReducerError("reported value differs from the host reduction")
+        except ReducerError as e:
+            raise EvaluationError(f"trusted reduction failed: {e}") from None
+        return metrics, {"raw_digest": raw_digest(obs), "raw": [o.to_dict() for o in obs], "metrics": metrics}
+
     def start(self, baseline_source: bytes) -> str:
+        self._require_optimizable()
         if self.started:
             raise AdmissionError("engine already started")
         rep = self.cutlist.check(*self._inspect(baseline_source))
@@ -119,7 +151,11 @@ class OctaveEngine:
         (self._sources / sha).write_bytes(baseline_source)
         meas = self.adapter.eval_tier_s(b.artifact)
         self._champ_s = meas.require()
-        gres = self._guards({"tier_s": [meas.metrics]}, "tier_s")
+        try:
+            base_metrics, _ = self._trusted(meas, self.plan)
+        except EvaluationError as e:
+            raise AdmissionError(f"baseline evidence unusable: {e}") from None
+        gres = self._guards({"tier_s": [base_metrics]}, "tier_s")
         if not gres.passed:
             raise AdmissionError("baseline violates hard guards: " + ", ".join(gres.names()))
         self.promoter.bootstrap(path)
@@ -168,6 +204,7 @@ class OctaveEngine:
 
     # ----------------------------------------------------------------- step
     def step(self, source: bytes, parent_sha256: str | None = None) -> StepResult:
+        self._require_optimizable()
         base = self.champion_sha()
         src_sha = sha256_bytes(source)
         t0 = time.monotonic()
@@ -192,13 +229,22 @@ class OctaveEngine:
         # 3. Tier-S screen (hard guards first: a guard breach is fatal however good the primary metric looks)
         ms = self.adapter.eval_tier_s(b.artifact)
         self.sched.charge(self.tier_s_octave, time.monotonic() - t0)
+        ms_metrics: dict = {}
+        ms_ev = None
+        if ms.ok and (self.constraints or self.reducer is not None):
+            try:
+                ms_metrics, ms_ev = self._trusted(ms, self.plan)
+            except EvaluationError as e:
+                self._log(sha, base, self.tier_s_octave, "tier_s", REJECT, {"error": str(e)}, reason="eval failure")
+                return self._finish(StepResult("tier_s", REJECT, candidate_sha256=sha,
+                                               reason="eval failure (fail-closed)"))
         if ms.ok and self.constraints:
-            gs = self._guards({"tier_s": [ms.metrics]}, "tier_s")
+            gs = self._guards({"tier_s": [ms_metrics]}, "tier_s")
             if not gs.passed:
                 why = "hard guard violated: " + ", ".join(gs.names())  # names only: the proposer never sees values
                 self._log(sha, base, self.tier_s_octave, "tier_s", REJECT,
                           {"champion": self._champ_s, "candidate": ms.value, "guards": guard_receipt(
-                              [c for c in self.constraints if c.split == "tier_s"], {"tier_s": [ms.metrics]}, gs),
+                              [c for c in self.constraints if c.split == "tier_s"], {"tier_s": [ms_metrics]}, gs),
                            "reason": why}, reason=why)
                 return self._finish(StepResult("guard", REJECT, candidate_sha256=sha, reason=why))
         if not ms.ok or not self.funnel.screen(self._champ_s, ms.value):
@@ -211,11 +257,15 @@ class OctaveEngine:
         t1 = time.monotonic()
         champ_art = self.champion_artifact()
         cand_metrics: list = []
+        cand_ev: list = []
 
         def run_candidate(seed: int) -> float:
             m = self.adapter.eval_tier_b(b.artifact, seed)
             v = m.require()
-            cand_metrics.append(dict(m.metrics))
+            met, ev = self._trusted(m, self.plan)
+            cand_metrics.append(met)
+            if ev is not None:
+                cand_ev.append(ev)
             return v
         try:
             fr = self.funnel.certify(lambda s: self.adapter.eval_tier_b(champ_art, s).require(),
@@ -228,10 +278,15 @@ class OctaveEngine:
         verdict, reasons = d.verdict, list(d.reasons)
         receipt = {"verdict": verdict, "candidate_sha256": sha, "baseline_sha256": base,
                    "scheme": self.funnel.cfg.scheme, "seeds": fr.seeds, "tier_s": ms.value,
-                   "champion_tier_s": self._champ_s, **d.to_dict()}
+                   "champion_tier_s": self._champ_s, "eval_split": self.eval_split.value, **d.to_dict()}
+        if self.plan is not None:
+            receipt["manifest_digest"] = self.plan.manifest_digest
+        if self.reducer is not None:
+            receipt["reducer"] = {"id": self.reducer.id, "identity": self.reducer.identity(),
+                                  "tiers": {"tier_s": [ms_ev] if ms_ev else [], "tier_b": cand_ev}}
         stage = "tier_b"
         if self.constraints:
-            obs = {"tier_s": [ms.metrics], "tier_b": cand_metrics}
+            obs = {"tier_s": [ms_metrics], "tier_b": cand_metrics}
             gres = self._guards(obs, "tier_s", "tier_b")
             receipt["guards"] = guard_receipt(self.constraints, obs, gres)
             if not gres.passed:  # fail closed: a statistical KEEP never survives a hard-guard breach
@@ -251,7 +306,8 @@ class OctaveEngine:
         try:
             path = self._stage(sha, b.artifact)
             dec = admit(path, evidence=receipt, cutlist_report=rep, expected_sha256=sha,
-                        evidence_ref=f"tier_b:{self.funnel.cfg.master_seed}", guards=self.constraints)
+                        evidence_ref=f"tier_b:{self.funnel.cfg.master_seed}", guards=self.constraints,
+                        reducer=self.reducer, plan=self.plan)
             self.promoter.promote(path, dec)
         except AdmissionError as e:
             self._log(sha, base, self.tier_b_octave, "admission", REJECT, {"error": str(e)}, reason=str(e))
@@ -268,6 +324,7 @@ class OctaveEngine:
     # ------------------------------------------------------------------ run
     def run(self, proposer: Proposer, iterations: int,
             on_step: Callable[[int, StepResult], None] | None = None) -> list[StepResult]:
+        self._require_optimizable()
         out = []
         for i in range(iterations):
             src = proposer(self.champion_source(), i, self.ladder.get(self.level))
@@ -279,6 +336,61 @@ class OctaveEngine:
             if on_step:
                 on_step(i, r)
         return out
+
+    # ---------------------------------------------------------- certification
+    def certify(self, source: bytes, panel: CertPanel, plan: SplitPlan, *, seed: int = 0) -> CertResult:
+        """Run a candidate once on a hidden ``cert`` panel under a budgeted, ledger-reserved attempt.
+
+        Every policy check and the build happen first (none touches the panel). Then one attempt is reserved
+        and committed; only then does the target run, so an exhausted panel never sees the target and a crash
+        consumes the attempt. The caller receives only a verdict and the remaining budget; margins, guard
+        names, raw digests and errors go to the restricted ledger and never into the search loop.
+        """
+        if plan.split != EvalSplit.CERT or plan.tier != "tier_b":
+            raise SplitPolicyError("certification requires a tier_b plan on the cert split")
+        if panel.panel_digest != plan.manifest_digest:
+            raise SplitPolicyError("panel digest does not match the cert manifest")
+        if self.plan is not None:  # the optimization plan and the cert plan must be one consistent family
+            mine = {m.split: m for m in self.plan.manifests}
+            if mine.get(EvalSplit.CERT, plan.manifest()).digest != plan.manifest().digest:
+                raise SplitPolicyError("cert manifest differs from the engine's split plan")
+            verify_disjoint([*(m for m in self.plan.manifests if m.split != EvalSplit.CERT), plan.manifest()])
+        specs = [c for c in self.constraints if c.split == "tier_b"]
+        if not specs:
+            raise SplitPolicyError("certification needs at least one tier_b constraint")
+        ev = getattr(self.adapter, "eval_split", None)
+        if not callable(ev):
+            raise SplitPolicyError("adapter has no eval_split")
+        base = self.champion_sha()
+        rep = self.cutlist.check(*self._inspect(source))
+        b = self.adapter.build(source) if rep.passed else None
+        if b is None or not b.ok:
+            raise AdmissionError("candidate rejected before certification (cut-list or build)")
+        sha = sha256_bytes(b.artifact)
+        spec_digest = sha256_text(canon_json({
+            "specs": specs_sha256(specs), "reducer": self.reducer.identity() if self.reducer else None,
+            "tier": plan.tier, "split": plan.split.value, "baseline": base, "seed": int(seed),
+            "manifests": sorted(m.digest for m in plan.manifests)}))
+        attempt = self.ledger.reserve_cert(panel, candidate_sha256=sha, spec_digest=spec_digest)  # may raise Exhausted
+        receipt: dict = {"candidate_sha256": sha, "baseline_sha256": base, "panel_id": panel.panel_id,
+                         "panel_digest": panel.panel_digest, "spec_digest": spec_digest, "seed": int(seed)}
+        verdict, rdigest = "FAIL", None
+        try:
+            m = ev(b.artifact, EvalSplit.CERT.value, int(seed))
+            receipt["value"] = _clean(m.value) if m.ok else None
+            met, rev = self._trusted(m, plan)
+            if rev is not None:
+                rdigest = rev["raw_digest"]
+                receipt["reducer"] = {"id": self.reducer.id, "identity": self.reducer.identity(), **rev}
+            if not m.ok:
+                receipt["error"] = "measurement not ok"
+            else:
+                gres = evaluate_guards(specs, {"tier_b": [met]})
+                receipt["guards"] = guard_receipt(specs, {"tier_b": [met]}, gres)
+                verdict = "PASS" if gres.passed else "FAIL"
+        except Exception as e:  # noqa: BLE001 - any failure is a FAIL, never a retry; detail stays private
+            receipt["error"] = type(e).__name__
+        return self.ledger.complete_cert(attempt, verdict=verdict, raw_digest=rdigest, receipt=_clean(receipt))
 
     def rollback(self) -> str:
         sha = self.promoter.rollback()

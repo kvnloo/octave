@@ -11,6 +11,7 @@ Contract
 * ``eval_tier_s`` is the cheap, deterministic screen (one number).
 * ``eval_tier_b`` is one holdout measurement for a seed (the engine interleaves them).
 * ``descriptor`` maps an artifact to its MAP-Elites behavior descriptor.
+* Optional ``eval_split(artifact, split, seed)`` evaluates a certification panel (``OctaveEngine.certify``).
 * A ``Measurement`` may also carry ``metrics`` (name -> number). The engine judges them against its
   hard :class:`~octave.guards.ConstraintSpec` guards; the primary ``value`` alone can never admit a candidate
   that breaks a guard.
@@ -30,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 from .archive import Axis
+from .reducer import RawObservation, ReducerError
 
 
 class EvaluationError(Exception):
@@ -56,6 +58,7 @@ class Measurement:
     descriptor: Mapping[str, Any] = field(default_factory=dict)
     detail: str = ""
     metrics: Mapping[str, float] = field(default_factory=dict)   # side metrics that hard guards judge
+    raw: tuple | None = None   # per-item RawObservation rows; a configured ReducerSpec derives metrics from these
 
     def require(self) -> float:
         if not self.ok or not math.isfinite(self.value):
@@ -75,6 +78,12 @@ class TargetAdapter(Protocol):
     def eval_tier_s(self, artifact: bytes) -> Measurement: ...
     def eval_tier_b(self, artifact: bytes, seed: int) -> Measurement: ...
     def descriptor(self, artifact: bytes, tier_s: Measurement) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
+class SplitEvaluator(Protocol):
+    """Optional capability: evaluate a named evaluation split (e.g. ``"cert"``) for a seed."""
+    def eval_split(self, artifact: bytes, split: str, seed: int) -> Measurement: ...
 
 
 # ------------------------------------------------------------------ command
@@ -105,17 +114,22 @@ class CommandTargetAdapter:
     * build: exit 0; the artifact is the ``{out}`` file if written, else the source.
     * tier_s / tier_b: exit 0 and the last stdout line is JSON ``{"value": <number>,
       "descriptor": {...}, "metrics": {"name": <number>, ...}}`` (``"ok": false`` or a non-finite
-      value fails closed; ``metrics`` feeds hard guards and is optional).
+      value fails closed; ``metrics`` feeds hard guards and is optional; ``raw`` is an optional list of
+      ``{"item_id", "group_id", "values"}`` rows for a host-side :class:`~octave.reducer.ReducerSpec`).
+    * ``split_cmd`` (optional) adds ``eval_split``; its argv also accepts ``{split}``.
     """
 
     def __init__(self, *, tier_s: Sequence[str], tier_b: Sequence[str], build: Sequence[str] | None = None,
                  metric: str = "metric", lower_is_better: bool = True, flags: Sequence[str] = (),
                  axes: Sequence[Axis] = (), src_suffix: str = ".src", timeout_s: float = 300.0,
-                 cwd: str | None = None, name: str = "command"):
+                 cwd: str | None = None, name: str = "command", split_cmd: Sequence[str] | None = None):
         self.name, self.metric, self.lower_is_better = name, metric, lower_is_better
         self.axes = tuple(axes) or (Axis.categorical("target"),)
         self._build, self._s, self._b = build, tier_s, tier_b
         self._flags, self._suffix, self._timeout, self._cwd = tuple(flags), src_suffix, timeout_s, cwd
+        if split_cmd is not None:   # only then does the adapter advertise eval_split
+            self._split_cmd = split_cmd
+            self.eval_split = self._eval_split
 
     def _run(self, argv: Sequence[str], **fmt: str) -> subprocess.CompletedProcess:
         cmd = [a.format_map(fmt) for a in argv]
@@ -138,13 +152,16 @@ class CommandTargetAdapter:
                 return BuildResult(False, b"", (p.stderr or p.stdout)[-400:])
             return BuildResult(True, out.read_bytes() if out.exists() else source, "")
 
-    def _measure(self, argv: Sequence[str], artifact: bytes, seed: int) -> Measurement:
+    def _eval_split(self, artifact: bytes, split: str, seed: int) -> Measurement:
+        return self._measure(self._split_cmd, artifact, seed, split=str(split))
+
+    def _measure(self, argv: Sequence[str], artifact: bytes, seed: int, **extra: str) -> Measurement:
         with tempfile.TemporaryDirectory() as d:
             art = Path(d) / "artifact"
             art.write_bytes(artifact)
             art.chmod(art.stat().st_mode | stat.S_IXUSR)
             try:
-                p = self._run(argv, artifact=str(art), seed=str(seed))
+                p = self._run(argv, artifact=str(art), seed=str(seed), **extra)
                 if p.returncode != 0:
                     return Measurement(False, detail=f"exit {p.returncode}")
                 obj = parse_json_line(p.stdout)
@@ -153,7 +170,12 @@ class CommandTargetAdapter:
                 return Measurement(False, detail=f"{type(e).__name__}")
             if obj.get("ok", True) is not True or not math.isfinite(val):
                 return Measurement(False, detail="bench reported failure or non-finite value")
-            return Measurement(True, val, dict(obj.get("descriptor", {})), metrics=_numeric_metrics(obj.get("metrics")))
+            try:
+                raw = (tuple(RawObservation.from_dict(r) for r in obj["raw"]) if obj.get("raw") is not None else None)
+            except (ReducerError, TypeError):
+                return Measurement(False, detail="malformed raw observations")
+            return Measurement(True, val, dict(obj.get("descriptor", {})), metrics=_numeric_metrics(obj.get("metrics")),
+                               raw=raw)
 
     def eval_tier_s(self, artifact: bytes) -> Measurement:
         return self._measure(self._s, artifact, 0)
@@ -226,6 +248,14 @@ class InMemoryTargetAdapter:
         own = random.Random(f"own:{hashlib.sha256(artifact).hexdigest()}:{seed}").gauss(0.0, self.own_noise)
         self.calls += 1
         return Measurement(True, self.objective(p) + shared + own + self.drift * self.calls)
+
+    def eval_split(self, artifact: bytes, split: str, seed: int) -> Measurement:
+        try:
+            p = self.decode(artifact)
+        except (ValueError, json.JSONDecodeError):
+            return Measurement(False, detail="bad artifact")
+        self.calls += 1
+        return Measurement(True, self.objective(p) + random.Random(f"{split}:{seed}").gauss(0.0, self.noise))
 
     @staticmethod
     def _desc(p: Sequence[float]) -> dict:

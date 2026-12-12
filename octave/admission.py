@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Sequence
 
 from .guards import ConstraintSpec, GuardError, reverify_receipt_guards
+from .reducer import RawObservation, ReducerError, ReducerSpec, raw_digest, reduce_metrics
+from .splits import OPTIMIZABLE, SplitPlan
 
 try:
     import fcntl
@@ -66,13 +68,56 @@ def _verdict_of(evidence) -> tuple[str, str | None, str | None]:
     raise AdmissionError("evidence must be a receipt dict")
 
 
+def _reverify_reducer(evidence: dict, reducer: ReducerSpec, plan: SplitPlan | None,
+                      guards: Sequence[ConstraintSpec]) -> None:
+    """Recompute every reduction from the receipt's raw rows; metrics must match exactly, nothing is trusted."""
+    block = evidence.get("reducer")
+    if not isinstance(block, dict) or block.get("id") != reducer.id or block.get("identity") != reducer.identity():
+        raise AdmissionError("receipt carries no evidence from the configured trusted reducer")
+    tiers = block.get("tiers")
+    if not isinstance(tiers, dict) or not tiers.get("tier_b"):
+        raise AdmissionError("receipt carries no reduced tier_b evidence")
+    need = {"tier_b"} | {g.split for g in guards}
+    gobs = (evidence.get("guards") or {}).get("observations") if isinstance(evidence.get("guards"), dict) else None
+    for tier in sorted(need | set(tiers)):
+        evals = tiers.get(tier) or []
+        if tier in need and not evals:
+            raise AdmissionError(f"receipt carries no reduced {tier} evidence")
+        reduced = []
+        for e in evals:
+            try:
+                obs = tuple(RawObservation.from_dict(r) for r in e["raw"])
+                if raw_digest(obs) != e.get("raw_digest"):
+                    raise AdmissionError("raw digest mismatch")
+                if plan is not None and sorted((o.item_id, o.group_id) for o in obs) != list(plan.manifest().pairs()):
+                    raise AdmissionError("raw observations do not cover the declared split exactly")
+                metrics = reduce_metrics(obs, reducer)
+            except (ReducerError, KeyError, TypeError) as ex:
+                raise AdmissionError(f"reducer evidence unusable: {type(ex).__name__}") from None
+            if metrics != e.get("metrics"):
+                raise AdmissionError("reported metrics differ from the host reduction of the raw observations")
+            reduced.append(metrics)
+        if tier in need:
+            seen = gobs.get(tier) if isinstance(gobs, dict) else None
+            ok = (isinstance(seen, list) and len(seen) == len(reduced) and all(
+                isinstance(o, dict) and all(k in r and o[k] == r[k] for k in o) for o, r in zip(seen, reduced)))
+            if not ok:   # receipts keep only guard-relevant metrics, each of which must equal the reduction exactly
+                raise AdmissionError(f"guard observations for {tier} differ from the host reduction")
+
+
 def admit(artifact: str | Path, *, evidence: dict, cutlist_report, expected_sha256: str | None = None,
-          evidence_ref: str = "", guards: Sequence[ConstraintSpec] = ()) -> AdmissionDecision:
+          evidence_ref: str = "", guards: Sequence[ConstraintSpec] = (),
+          reducer: ReducerSpec | None = None, plan: SplitPlan | None = None) -> AdmissionDecision:
     """The admission gate. Raises :class:`AdmissionError` unless every condition holds.
 
     With ``guards`` the receipt's recorded observations are re-judged here against the caller's own
     constraint set (the receipt's own ``passed`` flag is never trusted), so a hand-built KEEP receipt
     cannot bypass a hard guard. A receipt that records a failed guard block is refused even without ``guards``.
+
+    With ``reducer`` every reduction in the receipt is recomputed from its raw rows (exact equality) and the guard
+    observations must equal the recomputed metrics; self-reported summaries cannot pass. With ``plan`` the receipt
+    must name the plan's split and manifest digest and the split must be optimizable (never ``cert``/``sealed``).
+    A configured ``reducer``/``plan`` is never satisfied by a receipt that omits the corresponding metadata.
     """
     p = Path(artifact)
     if not p.is_file():
@@ -89,6 +134,13 @@ def admit(artifact: str | Path, *, evidence: dict, cutlist_report, expected_sha2
         raise AdmissionError("evidence is not bound to this artifact hash")
     if not base:
         raise AdmissionError("evidence names no baseline hash")
+    if plan is not None:
+        if plan.split not in OPTIMIZABLE:
+            raise AdmissionError(f"the {plan.split.value} split can never admit a champion")
+        if evidence.get("eval_split") != plan.split.value or evidence.get("manifest_digest") != plan.manifest_digest:
+            raise AdmissionError("evidence was not gathered on the declared split manifest")
+    if reducer is not None:
+        _reverify_reducer(evidence, reducer, plan, guards)
     block = evidence.get("guards")
     if isinstance(block, dict) and block.get("passed") is not True:
         raise AdmissionError("evidence records a failed hard guard")

@@ -11,8 +11,7 @@ the orchestrating engine and CLI.
 
 **Not here:** any specific target (kernels, shaders, cartridges, search problems), domain solvers,
 contest-specific content, fleet or host configuration, model training, secrets. Targets plug in
-through `TargetAdapter` from their own repos. The first consumers are engram kernels, cartridges and
-cairn-engine; they depend on octave, never the reverse.
+through `TargetAdapter` from their own repos; consumers depend on octave, never the reverse.
 
 ## Rules
 
@@ -31,7 +30,7 @@ cairn-engine; they depend on octave, never the reverse.
 ## Layout
 
 ```
-octave/       package (timescales, cutlist, evidence, admission, archive, adapter, engine, cli)
+octave/       package (timescales, cutlist, evidence, guards, reducer, splits, admission, archive, adapter, engine, cli)
 tests/        unittest-style tests, one file per module
 docs/         ARCHITECTURE.md
 ```
