@@ -131,9 +131,9 @@ by `worst` or `mean`, with an optional tolerance. Adapters report side metrics i
 
 | Target | Adapter shape |
 |---|---|
-| Compiled or Metal kernels (engram, `voltron_mlx_fast`) | `CommandTargetAdapter`: build command compiles the source variant, Tier-S checks bit-exactness and a short timing, Tier-B runs the full seeded benchmark. Use `bitexact_rules()` plus `introspection_rules()`; axes such as tile size and vector width. |
-| Cache cartridges (P2) | Source is the cartridge recipe, build packs it, Tier-S is a small replay for hit-rate and latency, Tier-B is the seeded workload replay. Ladder: O1 recipe tweak, O2 certify, O3 re-baseline per model, O4 redesign the cartridge format. |
-| cairn-engine | Keep its domain solvers where they are. Write a thin adapter in that repo that shells out to its existing build and bench, and import octave for the gate, ledger and promotion. Its existing cut-list, MAP-Elites and admission code then become octave configuration. |
+| Compiled or GPU/Metal kernels | `CommandTargetAdapter`: build command compiles the source variant, Tier-S checks bit-exactness and a short timing, Tier-B runs the full seeded benchmark. Use `bitexact_rules()` plus `introspection_rules()`; axes such as tile size and vector width. |
+| Adapter / cache overlays | Source is the overlay or policy recipe, build packs it, Tier-S is a small replay for hit-rate, latency and leakage guards, Tier-B is the seeded workload replay. Ladder: O1 recipe tweak, O2 certify, O3 re-baseline per model, O4 redesign the format. |
+| Combinatorial / scientific solvers | Keep domain solvers in their own repo. Write a thin adapter that shells out to existing build and bench scripts, and import octave for the gate, ledger and promotion. Existing cut-lists, MAP-Elites and admission policies become octave configuration. |
 
 ## Non-goals
 
