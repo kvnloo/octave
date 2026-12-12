@@ -7,7 +7,7 @@ name = "octave-autokernel"
 version = "0.1.0"
 description = "Logarithmic multi-timescale AutoKernel optimization engine: Cut-List gating, ABBA evidence ledgers, MAP-Elites, and SHA-256 atomic admission"
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "GPL-3.0-or-later" }
 requires-python = ">=3.11"
 dependencies = []
 
