@@ -4,6 +4,8 @@
 * :class:`ReducerSpec`     a host-owned, versioned, pure reducer plus the exact metric keys it must emit.
 * :func:`raw_digest`       canonical SHA-256 over the raw observations.
 * :func:`reduce_metrics`   run the reducer; any anomaly raises :class:`ReducerError` (never a fallback).
+* :func:`sign_fixture` / :func:`verify_fixture` / :func:`verify_reducer_fixture`  digest-signed replay fixtures
+  that pin a reducer's behaviour on known raw rows.
 
 A digest proves consistency, not provenance: a target that fabricates raw observations is only stopped by
 trusted collection or independent verification. What this module does stop is a target reporting summary
@@ -13,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ._canon import canon_json, check_id, norm_num, sha256_text
 
@@ -104,3 +106,67 @@ def reduce_metrics(obs: Sequence[RawObservation], reducer: ReducerSpec) -> dict[
         return {k: norm_num(out[k], f"metric {k!r}") for k in sorted(out)}
     except ValueError as e:
         raise ReducerError(str(e)) from None
+
+
+# ------------------------------------------------------------ signed replay fixtures
+def sign_fixture(payload: Mapping[str, Any]) -> str:
+    """SHA-256 over the canonical JSON of every key except ``"signature"``. Raises ``ValueError`` if not canonical."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("fixture payload must be a mapping")
+    try:
+        return sha256_text(canon_json({k: v for k, v in payload.items() if k != "signature"}))
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"fixture is not canonical JSON: {e}") from None
+
+
+def verify_fixture(payload: Mapping[str, Any]) -> bool:
+    """True only when ``payload["signature"]`` equals :func:`sign_fixture`. Any anomaly is ``False``.
+
+    The signature is an unkeyed digest: it detects an edited fixture, not who wrote it.
+    """
+    try:
+        sig = payload["signature"]
+        return isinstance(sig, str) and sig == sign_fixture(payload)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def verify_reducer_fixture(reducer: ReducerSpec, fixture: Mapping[str, Any], *, rtol: float = 0.0,
+                           atol: float = 0.0) -> dict[str, float]:
+    """Replay a signed fixture ``{reducer_id, reducer_identity, raw, expected, signature}`` through ``reducer``.
+
+    Fails closed with :class:`ReducerError` on a bad signature, a different reducer id or identity, raw rows that
+    fail validation, a reduction error, a different key set, or any metric off by more than
+    ``atol + rtol * |expected|``. Returns the reduced metrics on success.
+    """
+    if not isinstance(reducer, ReducerSpec):
+        raise ReducerError("reducer must be a ReducerSpec")
+    try:
+        rtol, atol = norm_num(rtol, "rtol"), norm_num(atol, "atol")
+    except ValueError as e:
+        raise ReducerError(str(e)) from None
+    if rtol < 0 or atol < 0:
+        raise ReducerError("tolerances must be >= 0")
+    if not isinstance(fixture, Mapping) or not verify_fixture(fixture):
+        raise ReducerError("fixture signature is invalid")
+    if set(fixture) != {"reducer_id", "reducer_identity", "raw", "expected", "signature"}:
+        raise ReducerError("fixture has missing or unexpected fields")
+    if fixture["reducer_id"] != reducer.id:
+        raise ReducerError("fixture reducer_id differs from the reducer")
+    if fixture["reducer_identity"] != reducer.identity():
+        raise ReducerError("fixture reducer_identity differs from the reducer")
+    raw = fixture["raw"]
+    if not isinstance(raw, (list, tuple)):
+        raise ReducerError("fixture raw must be a list of observations")
+    got = reduce_metrics([RawObservation.from_dict(r) for r in raw], reducer)
+    expected = fixture["expected"]
+    if not isinstance(expected, Mapping) or set(expected) != set(got):
+        raise ReducerError("fixture expected keys differ from the reducer output")
+    for k in sorted(got):
+        try:
+            e = norm_num(expected[k], f"expected {k!r}")
+        except ValueError as err:
+            raise ReducerError(str(err)) from None
+        if abs(got[k] - e) > atol + rtol * abs(e):
+            raise ReducerError(f"metric {k!r} deviates from the fixture: {got[k]!r} vs {e!r}")
+    return got
