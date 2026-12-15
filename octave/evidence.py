@@ -19,7 +19,9 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
+
+from ._canon import norm_num
 
 KEEP, REJECT, INCONCLUSIVE = "KEEP", "REJECT", "INCONCLUSIVE"
 VERDICTS = (KEEP, REJECT, INCONCLUSIVE)
@@ -164,6 +166,334 @@ def decide(diffs: Sequence[float], *, alpha: float = 0.05, min_pairs: int = 8,
         v = INCONCLUSIVE
         reasons.append(f"CI [{lo:.6g}, {hi:.6g}] / p={p:.4g} does not clear effect {min_effect:.6g} at alpha {alpha}")
     return Decision(v, n, mean, lo, hi, p, wins, losses, n - wins - losses, tuple(reasons))
+
+
+# ------------------------------------------------------- clustered paired statistics
+# Items drawn from the same source group are correlated. Resampling them as if independent understates the
+# variance and overstates confidence, so decisions here are made on one value per cluster (equal weight).
+_M64 = (1 << 64) - 1
+
+
+class _SplitMix64:
+    """Deterministic 64-bit PRNG (SplitMix64) with an unbiased bounded draw (Lemire multiply-shift)."""
+
+    __slots__ = ("_s",)
+
+    def __init__(self, seed: int) -> None:
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError("seed must be an int")
+        self._s = seed & _M64
+
+    def next64(self) -> int:
+        self._s = (self._s + 0x9E3779B97F4A7C15) & _M64
+        z = self._s
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _M64
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _M64
+        return z ^ (z >> 31)
+
+    def below(self, n: int) -> int:
+        """Uniform integer in ``[0, n)`` by multiply-shift with rejection of the biased low band."""
+        m = self.next64() * n
+        low = m & _M64
+        if low < n:
+            thresh = ((1 << 64) - n) % n
+            while low < thresh:
+                m = self.next64() * n
+                low = m & _M64
+        return m >> 64
+
+
+def _check_alpha(alpha) -> float:
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0 < alpha < 1):
+        raise ValueError("alpha must be in (0,1)")
+    return float(alpha)
+
+
+def _check_count(v, what: str, minimum: int = 1) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
+        raise ValueError(f"{what} must be an int >= {minimum}")
+    return v
+
+
+def _check_vals(vals: Sequence[float], what: str = "cluster values") -> list[float]:
+    if isinstance(vals, (str, bytes)) or not isinstance(vals, Sequence) or len(vals) == 0:
+        raise ValueError(f"{what} must be a non-empty sequence")
+    return [norm_num(v, what) for v in vals]
+
+
+def _quantile7(sorted_x: Sequence[float], p: float) -> float:
+    """Hyndman-Fan type 7 quantile of an ascending list (linear interpolation of order statistics)."""
+    n = len(sorted_x)
+    h = (n - 1) * p
+    lo = min(max(int(math.floor(h)), 0), n - 1)
+    hi = min(lo + 1, n - 1)
+    return sorted_x[lo] + (h - lo) * (sorted_x[hi] - sorted_x[lo])
+
+
+def _group_pairs(pairs: Sequence[tuple[str, float]]) -> dict[str, list[float]]:
+    if isinstance(pairs, (str, bytes)) or not isinstance(pairs, Sequence) or len(pairs) == 0:
+        raise ValueError("pairs must be a non-empty sequence of (group_id, gain)")
+    groups: dict[str, list[float]] = {}
+    for p in pairs:
+        if not isinstance(p, (tuple, list)) or len(p) != 2:
+            raise ValueError("each pair must be (group_id, gain)")
+        g, v = p
+        if not isinstance(g, str) or not g.strip():
+            raise ValueError("group_id must be a non-blank string")
+        groups.setdefault(g, []).append(norm_num(v, "gain"))
+    return groups
+
+
+def cluster_means(pairs: Sequence[tuple[str, float]]) -> list[tuple[str, float, int]]:
+    """``(group_id, mean_gain, n_items)`` per group, sorted by ``group_id``; each group counts once."""
+    groups = _group_pairs(pairs)
+    return [(g, math.fsum(v) / len(v), len(v)) for g, v in sorted(groups.items())]
+
+
+def cluster_bootstrap_ci(cluster_vals: Sequence[float], *, alpha: float = 0.05, n_boot: int = 4000,
+                         seed: int = 0) -> tuple[float, float]:
+    """Percentile CI of the mean over clusters: resample clusters (not items) with a SplitMix64 stream."""
+    vals = _check_vals(cluster_vals)
+    alpha = _check_alpha(alpha)
+    n_boot = _check_count(n_boot, "n_boot")
+    rng = _SplitMix64(seed)
+    s = len(vals)
+    means = sorted(math.fsum(vals[rng.below(s)] for _ in range(s)) / s for _ in range(n_boot))
+    return _quantile7(means, alpha / 2), _quantile7(means, 1 - alpha / 2)
+
+
+def exact_signflip_pvalue(cluster_vals: Sequence[float], *, theta: float = 0.0, exact_max: int = 22,
+                          n_mc: int = 20000, seed: int = 0) -> tuple[float, str]:
+    """One-sided sign-flip test of H0 mean <= ``theta``. Returns ``(p, "exact" | "mc")``.
+
+    With ``S <= exact_max`` clusters every one of the 2^S sign patterns is visited (Gray-code walk, one
+    update per step). Above that, ``(hits + 1) / (n_mc + 1)`` over a deterministic SplitMix64 stream.
+    """
+    vals = _check_vals(cluster_vals)
+    theta = norm_num(theta, "theta")
+    exact_max = _check_count(exact_max, "exact_max", 0)
+    n_mc = _check_count(n_mc, "n_mc")
+    d = [v - theta for v in vals]
+    s = len(d)
+    obs = math.fsum(d)
+    tol = 1e-9 * max(1.0, math.fsum(abs(x) for x in d))
+    if s <= exact_max:
+        sign = [1] * s
+        cur = obs
+        hits = 1  # the all-positive pattern is the observed statistic itself
+        for i in range(1, 1 << s):
+            b = (i & -i).bit_length() - 1
+            cur -= 2 * sign[b] * d[b]
+            sign[b] = -sign[b]
+            if cur >= obs - tol:
+                hits += 1
+        return hits / (1 << s), "exact"
+    rng = _SplitMix64(seed)
+    hits = 0
+    for _ in range(n_mc):
+        tot, word, left = 0.0, 0, 0
+        for x in d:
+            if left == 0:
+                word, left = rng.next64(), 64
+            tot += x if word & 1 else -x
+            word >>= 1
+            left -= 1
+        if tot >= obs - tol:
+            hits += 1
+    return (hits + 1) / (n_mc + 1), "mc"
+
+
+def holm_adjust(pvals: Mapping[str, float], *, family_size: int | None = None) -> dict[str, float]:
+    """Holm-Bonferroni step-down adjusted p-values (controls family-wise error).
+
+    ``m = max(family_size or 0, len(pvals))``: members of the declared family that were never tested count
+    as ``p = 1.0``, so testing only the winners cannot shrink the correction.
+    """
+    if not isinstance(pvals, Mapping) or not pvals:
+        raise ValueError("pvals must be a non-empty mapping")
+    for k, p in pvals.items():
+        if not isinstance(k, str) or not k:
+            raise ValueError("p-value names must be non-empty strings")
+        if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p) or not (0.0 <= p <= 1.0):
+            raise ValueError(f"p-value {k!r} must be finite and in [0,1]")
+    if family_size is not None:
+        _check_count(family_size, "family_size")
+    m = max(family_size or 0, len(pvals))
+    out: dict[str, float] = {}
+    running = 0.0
+    for i, (k, p) in enumerate(sorted(pvals.items(), key=lambda kv: (kv[1], kv[0]))):
+        running = max(running, min(1.0, (m - i) * float(p)))
+        out[k] = running
+    return {k: out[k] for k in pvals}
+
+
+def leave_largest_cluster_out(pairs: Sequence[tuple[str, float]], *, alpha: float = 0.05, n_boot: int = 4000,
+                              seed: int = 0) -> dict | None:
+    """Re-estimate without the cluster that contributes the most items (a dominance check).
+
+    Tie-break: largest ``|cluster_mean - overall_mean|``, then smallest ``group_id``. Also reports the range of
+    the estimate when each cluster is dropped in turn. ``None`` when fewer than 3 clusters exist.
+    """
+    cm = cluster_means(pairs)
+    if len(cm) < 3:
+        return None
+    overall = math.fsum(m for _, m, _ in cm) / len(cm)
+    drop = min(cm, key=lambda c: (-c[2], -abs(c[1] - overall), c[0]))
+    rest = [m for g, m, _ in cm if g != drop[0]]
+    lo, hi = cluster_bootstrap_ci(rest, alpha=alpha, n_boot=n_boot, seed=seed)
+    total = math.fsum(m for _, m, _ in cm)
+    loo = [(total - m) / (len(cm) - 1) for _, m, _ in cm]
+    return {"dropped_group": drop[0], "dropped_items": drop[2], "n_clusters": len(cm) - 1,
+            "estimate": math.fsum(rest) / len(rest), "ci_low": lo, "ci_high": hi,
+            "loo_min": min(loo), "loo_max": max(loo)}
+
+
+@dataclass(frozen=True)
+class ClusteredDecision:
+    verdict: str
+    n_items: int
+    n_clusters: int
+    estimate: float
+    ci_low: float
+    ci_high: float
+    p_value: float
+    p_adjusted: float
+    p_method: str
+    p_alpha: float
+    llso: dict | None = None
+    reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        d = dict(self.__dict__)
+        d["reasons"] = list(self.reasons)
+        return d
+
+
+def decide_clustered(pairs: Sequence[tuple[str, float]], *, alpha: float = 0.05, min_clusters: int = 8,
+                     min_effect: float = 0.0, n_boot: int = 4000, seed: int = 0,
+                     family_size: int | None = None, p_alpha: float | None = None,
+                     with_llso: bool = True) -> ClusteredDecision:
+    """Fail-closed KEEP / REJECT / INCONCLUSIVE on ``(group_id, gain)`` pairs, one vote per cluster.
+
+    ``KEEP`` needs ``n_clusters >= min_clusters``, a cluster-bootstrap ``ci_low > min_effect`` AND a Holm-adjusted
+    one-sided sign-flip ``p < p_alpha`` (default ``alpha``) for H0 mean <= ``min_effect``. The leave-largest-
+    cluster-out result is reported for audit and never upgrades a verdict. Unusable data is ``INCONCLUSIVE``.
+    """
+    alpha = _check_alpha(alpha)
+    p_alpha = alpha if p_alpha is None else _check_alpha(p_alpha)
+    min_clusters = _check_count(min_clusters, "min_clusters")
+    min_effect = norm_num(min_effect, "min_effect")
+    nan = float("nan")
+    try:
+        cm = cluster_means(pairs)
+    except ValueError as e:
+        return ClusteredDecision(INCONCLUSIVE, 0, 0, nan, nan, nan, 1.0, 1.0, "none", p_alpha, None, (str(e),))
+    vals = [m for _, m, _ in cm]
+    n_items = sum(c for _, _, c in cm)
+    est = math.fsum(vals) / len(vals)
+    lo, hi = cluster_bootstrap_ci(vals, alpha=alpha, n_boot=n_boot, seed=seed)
+    p, method = exact_signflip_pvalue(vals, theta=min_effect, seed=seed)
+    adj = holm_adjust({"primary": p}, family_size=family_size)["primary"]
+    llso = leave_largest_cluster_out(pairs, alpha=alpha, n_boot=n_boot, seed=seed) if with_llso else None
+    reasons: list[str] = []
+    if len(vals) < min_clusters:
+        v = INCONCLUSIVE
+        reasons.append(f"only {len(vals)} clusters < min_clusters {min_clusters} ({n_items} items do not count)")
+    elif lo > min_effect and adj < p_alpha:
+        v = KEEP
+    elif hi <= min_effect:
+        v = REJECT
+        reasons.append(f"CI upper bound {hi:.6g} <= required effect {min_effect:.6g}")
+    else:
+        v = INCONCLUSIVE
+        reasons.append(f"CI [{lo:.6g}, {hi:.6g}] / adjusted p={adj:.4g} does not clear effect {min_effect:.6g}")
+    return ClusteredDecision(v, n_items, len(vals), est, lo, hi, p, adj, method, p_alpha, llso, tuple(reasons))
+
+
+# --------------------------------------------------------------- A/A null calibration
+@dataclass(frozen=True)
+class AACalibrationResult:
+    ok: bool
+    n_clusters: int
+    mean_diff: float
+    ci_low: float
+    ci_high: float
+    noise_half_width: float
+    noise_limit: float
+    identity_ok: bool
+    noise_ok: bool
+    null_verdict: str
+    null_not_keep: bool
+    mde_half_width: float | None = None
+    mde_ok: bool | None = None
+    reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        d = dict(self.__dict__)
+        d["reasons"] = list(self.reasons)
+        return d
+
+
+def aa_calibrate(pairs_a: Sequence[tuple[str, float]], pairs_b: Sequence[tuple[str, float]] | None = None, *,
+                 min_effect: float, alpha: float = 0.05, max_noise_ratio: float = 0.1, n_boot: int = 4000,
+                 seed: int = 0, reference_pairs: Sequence[tuple[str, float]] | None = None) -> AACalibrationResult:
+    """Check the measurement itself on an A/A comparison (same thing on both sides) before trusting a real one.
+
+    ``pairs_b is None``: each ``(group, v)`` in ``pairs_a`` is already an A/A difference. Otherwise both arms must
+    cover the identical cluster set and the cluster differences are ``a - b``. Passes only when the mean
+    difference and the CI half-width are each at most ``max_noise_ratio * min_effect``, ``decide_clustered``
+    does not emit ``KEEP`` on the null, and (when ``reference_pairs`` gives A/A differences from a larger pool)
+    the empirical half-width of an S-cluster mean, ``mde_half_width``, is below ``min_effect``.
+    """
+    min_effect = norm_num(min_effect, "min_effect")
+    if min_effect <= 0:
+        raise ValueError("min_effect must be > 0")
+    alpha = _check_alpha(alpha)
+    ratio = norm_num(max_noise_ratio, "max_noise_ratio")
+    if ratio <= 0:
+        raise ValueError("max_noise_ratio must be > 0")
+    n_boot = _check_count(n_boot, "n_boot")
+    if pairs_b is None:
+        diffs = [(g, m) for g, m, _ in cluster_means(pairs_a)]
+    else:
+        ca, cb = cluster_means(pairs_a), cluster_means(pairs_b)
+        if [g for g, _, _ in ca] != [g for g, _, _ in cb]:
+            raise ValueError("A and B must cover identical cluster sets")
+        diffs = [(g, ma - mb) for (g, ma, _), (_, mb, _) in zip(ca, cb)]
+    if len(diffs) < 2:
+        raise ValueError("A/A calibration needs at least 2 clusters")
+    vals = [d for _, d in diffs]
+    s = len(vals)
+    mean = math.fsum(vals) / s
+    lo, hi = cluster_bootstrap_ci(vals, alpha=alpha, n_boot=n_boot, seed=seed)
+    half = (hi - lo) / 2
+    limit = ratio * min_effect
+    identity_ok = abs(mean) <= limit
+    noise_ok = half <= limit
+    null = decide_clustered(diffs, alpha=alpha, min_clusters=2, min_effect=0.0, n_boot=n_boot, seed=seed,
+                            with_llso=False)
+    null_not_keep = null.verdict != KEEP
+    reasons: list[str] = []
+    if not identity_ok:
+        reasons.append(f"|mean A/A difference| {abs(mean):.6g} > noise limit {limit:.6g}")
+    if not noise_ok:
+        reasons.append(f"A/A CI half-width {half:.6g} > noise limit {limit:.6g}")
+    if not null_not_keep:
+        reasons.append("decision rule emitted KEEP on an A/A null")
+    mde_half = mde_ok = None
+    if reference_pairs is not None:
+        ref = [m for _, m, _ in cluster_means(reference_pairs)]
+        rref = _SplitMix64(seed ^ 0x5DEECE66D)
+        n = len(ref)
+        ms = sorted(math.fsum(ref[rref.below(n)] for _ in range(s)) / s for _ in range(n_boot))
+        mde_half = (_quantile7(ms, 1 - alpha / 2) - _quantile7(ms, alpha / 2)) / 2
+        mde_ok = mde_half < min_effect
+        if not mde_ok:
+            reasons.append(f"{s} clusters give half-width {mde_half:.6g} >= min_effect {min_effect:.6g}: "
+                           "cannot detect the required effect")
+    ok = identity_ok and noise_ok and null_not_keep and mde_ok is not False
+    return AACalibrationResult(ok, s, mean, lo, hi, half, limit, identity_ok, noise_ok, null.verdict,
+                               null_not_keep, mde_half, mde_ok, tuple(reasons))
 
 
 # --------------------------------------------------------------------- ledgers

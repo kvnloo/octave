@@ -30,7 +30,7 @@ through `TargetAdapter` from their own repos; consumers depend on octave, never 
 ## Layout
 
 ```
-octave/       package (timescales, cutlist, evidence, guards, reducer, splits, admission, archive, adapter, engine, cli)
+octave/       package (timescales, cutlist, evidence, guards, reducer, splits, preflight, admission, archive, adapter, engine, cli)
 tests/        unittest-style tests, one file per module
 docs/         ARCHITECTURE.md
 ```
