@@ -19,6 +19,13 @@ from .splits import EvalSplit, SplitManifest, SplitPlan, SplitPolicyError, verif
 from .presets import (PRESETS, certified_constraints, ceiling, constraints_from_config, exact, floor,
                       kernel_constraints, leakage_constraints, mixture_guards, substitution_guards)
 from .timescales import DEFAULT_LADDER, Ladder, Octave, Scheduler, WriteBack, default_ladder
+from .items import (FailureBucket, HeadroomAllocator, HeadroomReport, ItemLedger, ItemLedgerError,
+                    ItemRecord, PowerDecision, ProposalSpec, classify_failure, paired_mde, records_digest)
+from .programs import (CandidateProposal, ParetoSurrogate, ProgramError, ProgramGenome, ProgramProposer,
+                       VALID_CACHES, VALID_VERIFIERS, pareto_axes)
+from .sequential import DeployedCertError, SequentialDeployedGate, SequentialResult
+from .amortize import (AmortizationError, AmortizationReceipt, AmortizationTarget,
+                       admit_amortized_adapter, extract_amortization_targets)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = [n for n in dir() if not n.startswith("_")]
