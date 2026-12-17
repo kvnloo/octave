@@ -167,6 +167,41 @@ the proposer. The tables `cert_panels`, `cert_attempts` and `cert_completions` a
 `IF NOT EXISTS` DDL, so a ledger written before this feature opens unchanged and its `evidence` rows are
 untouched; a table with an unexpected shape is refused.
 
+## 10. Niche-protected multi-fidelity screening (`multifidelity.py`)
+
+A single cheap screen, or plain successive halving that keeps the global top-k at every rung, assumes the
+cheap rung ranks candidates like the expensive one. It often does not (proxy-rank inversion): a family with a
+stronger inductive bias can start slow and win at full budget. Worse, when fast starters from one or two
+families fill every global slot, a whole family is cut at rung 0 and never measured again (niche extinction).
+Ranking measurements tie this to real runs: a slow-starting variant ranked 5th of 6 after a short screen
+and 1st at fifteen times the budget, and a global top-3 rung dropped it a second time.
+
+`NicheProtectedFunnel(cutlist, rungs, lower_is_better=, niche=, inspect=)` runs candidates through
+`RungSpec(name, budget, keep_fraction | top_k, min_per_niche=1, sanity_ratio=2.0, progress_weight=0.0)`
+rungs with strictly increasing budgets:
+
+1. the cut-list runs once per candidate before rung 0, so a violation costs no build or evaluation
+   (`cutlist=None` means the default cut-list, never an empty one; an inspector that raises is a violation);
+2. `select_survivors` (pure and deterministic, ties broken by id) refuses, with a machine-readable reason,
+   failed (`not_ok`), non-finite, bad-checkpoint, cut-list, niche-less, wrong-rung, undeclared and
+   catastrophically blown-up (`sanity_blowup`: worse than `sanity_ratio` times the rung median, or the
+   baseline when one is measured) candidates; slow starters inside the band are untouched;
+3. feasible candidates are grouped by niche (descriptor keys, `Axis` buckets as in the MAP-Elites archive,
+   or a callable), the best `min_per_niche` of every niche survive, and the remaining
+   `max(0, quota - protected)` slots go to the best scores globally. `min_per_niche=0` is plain successive
+   halving. `progress_weight` adds the in-rung improvement between the first and last
+   `checkpoint/<budget>` metric to the score, in metric units;
+4. each `RungDecision` lists protected, global and `rescued` survivors (kept only because of protection),
+   eliminations with reasons, per-niche coverage and extinct niches, all scores, and `RankInversion`
+   diagnostics: Kendall's tau-b (`kendall_tau`, exact, tie-corrected) and the inverted pairs between the
+   previous rung and this one.
+
+`run(candidates, eval_fn, baseline=)` calls `eval_fn(source, rung) -> Measurement`; an exception or a
+non-`Measurement` return is a failed observation. An unusable baseline raises instead of silently disabling
+the sanity check. The survivors of the last rung are finalists, best first. They are not certified: send them
+through `OctaveEngine.step` (Tier-B and admission). `NicheProtectedFunnel.for_engine(engine, rungs)` reuses
+the engine's cut-list, direction, inspector and archive axes.
+
 ## Plugging in real targets
 
 | Target | Adapter shape |
