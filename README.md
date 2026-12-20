@@ -19,6 +19,7 @@ propose -> CUT-LIST -> build -> Tier-S screen -> Tier-B ABBA holdout -> MAP-Elit
 | `octave.evidence` | ABBA / ABAB interleaving, paired bootstrap 95% CI, exact and Monte-Carlo sign tests, KEEP / REJECT / INCONCLUSIVE gate, append-only `decision.tsv`, immutable SQLite WAL `EvidenceLedger` |
 | `octave.admission` | SHA-256 admission (KEEP and cut-list passed and hash matches), content-addressed releases, atomic `current` symlink, rollback |
 | `octave.archive` | MAP-Elites archive and the Tier-S to Tier-B funnel with hash-locked holdout seeds |
+| `octave.multifidelity` | Niche-protected multi-fidelity successive halving: per-niche survivor guarantees, blow-up sanity filter, pre-build cut-list, Kendall-tau proxy-rank inversion diagnostics |
 | `octave.adapter` | `TargetAdapter` protocol, `CommandTargetAdapter` (any command, JSON stdout), `InMemoryTargetAdapter` |
 | `octave.engine` | `OctaveEngine`, the orchestrator |
 | `octave.cli` | `python3 -m octave init / check / run / status / rollback` |

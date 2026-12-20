@@ -1,8 +1,8 @@
 """octave: logarithmic multi-timescale AutoKernel optimization engine (stdlib only).
 
 Cut-List gating, ABBA evidence ledgers, fail-closed hard guards, trusted metric reduction, explicit evaluation
-splits with budgeted certification, MAP-Elites archive and SHA-256 atomic admission,
-for any target that implements :class:`TargetAdapter`.
+splits with budgeted certification, niche-protected multi-fidelity screening, MAP-Elites archive and
+SHA-256 atomic admission, for any target that implements :class:`TargetAdapter`.
 """
 from .adapter import (BuildResult, CommandProposer, CommandTargetAdapter, EvaluationError, InMemoryTargetAdapter,
                       Inspection, Measurement, PerturbProposer, SplitEvaluator, TargetAdapter)
@@ -14,6 +14,9 @@ from .evidence import (CertBudgetExhausted, CertError, CertPanel, CertResult, IN
                        interleaved_run, paired_bootstrap_ci, sign_test_pvalue)
 from .guards import (ConstraintSpec, GuardError, GuardOutcome, GuardResult, evaluate_guards, guard_receipt,
                      reverify_receipt_guards, specs_sha256)
+from .multifidelity import (Elimination, MultiFidelityCandidate, MultiFidelityError, MultiFidelityResult,
+                            NicheCoverage, NicheProtectedFunnel, RankInversion, RungDecision, RungObservation,
+                            RungSpec, Scored, kendall_tau)
 from .reducer import MetricReducer, RawObservation, ReducerError, ReducerSpec, raw_digest, reduce_metrics
 from .splits import EvalSplit, SplitManifest, SplitPlan, SplitPolicyError, verify_disjoint
 from .presets import (PRESETS, certified_constraints, ceiling, constraints_from_config, exact, floor,
