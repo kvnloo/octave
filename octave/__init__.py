@@ -1,8 +1,9 @@
 """octave: logarithmic multi-timescale AutoKernel optimization engine (stdlib only).
 
 Cut-List gating, ABBA evidence ledgers, fail-closed hard guards, trusted metric reduction, explicit evaluation
-splits with budgeted certification, cluster-level evidence with A/A calibration, canary-verified preflight, MAP-Elites archive and SHA-256 atomic admission,
-for any target that implements :class:`TargetAdapter`.
+splits with budgeted certification, cluster-level evidence with A/A calibration, canary-verified preflight,
+niche-protected multi-fidelity screening, MAP-Elites archive and SHA-256 atomic admission, for any target
+that implements :class:`TargetAdapter`.
 """
 from .adapter import (BuildResult, CommandProposer, CommandTargetAdapter, EvaluationError, InMemoryTargetAdapter,
                       Inspection, Measurement, PerturbProposer, SplitEvaluator, TargetAdapter)
@@ -16,6 +17,9 @@ from .evidence import (AACalibrationResult, CertBudgetExhausted, ClusteredDecisi
                        leave_largest_cluster_out)
 from .guards import (ConstraintSpec, GuardError, GuardOutcome, GuardResult, evaluate_guards, guard_receipt,
                      reverify_receipt_guards, specs_sha256)
+from .multifidelity import (Elimination, MultiFidelityCandidate, MultiFidelityError, MultiFidelityResult,
+                            NicheCoverage, NicheProtectedFunnel, RankInversion, RungDecision, RungObservation,
+                            RungSpec, Scored, kendall_tau)
 from .preflight import (CanaryCase, PreflightCanaryError, PreflightGate, PreflightGateOutcome, PreflightReport,
                         run_preflight)
 from .reducer import (MetricReducer, RawObservation, ReducerError, ReducerSpec, raw_digest, reduce_metrics, sign_fixture,

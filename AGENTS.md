@@ -6,8 +6,8 @@ Domain-agnostic multi-timescale optimization engine. Python 3.11+, stdlib only, 
 
 **Owns:** the octave ladder and scheduler; the fail-closed cut-list; interleaved-benchmark evidence (ABBA,
 paired bootstrap, sign tests, KEEP/REJECT/INCONCLUSIVE gate, immutable ledger); SHA-256 admission with atomic
-promotion and rollback; the MAP-Elites archive and Tier-S to Tier-B funnel; the `TargetAdapter` contract;
-the orchestrating engine and CLI.
+promotion and rollback; the MAP-Elites archive and Tier-S to Tier-B funnel; niche-protected multi-fidelity
+screening; the `TargetAdapter` contract; the orchestrating engine and CLI.
 
 **Not here:** any specific target (kernels, shaders, cartridges, search problems), domain solvers,
 contest-specific content, fleet or host configuration, model training, secrets. Targets plug in
@@ -30,7 +30,7 @@ through `TargetAdapter` from their own repos; consumers depend on octave, never 
 ## Layout
 
 ```
-octave/       package (timescales, cutlist, evidence, guards, reducer, splits, preflight, admission, archive, adapter, engine, cli)
+octave/       package (timescales, cutlist, evidence, guards, reducer, splits, preflight, admission, archive, multifidelity, adapter, engine, cli)
 tests/        unittest-style tests, one file per module
 docs/         ARCHITECTURE.md
 ```
