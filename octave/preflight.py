@@ -97,10 +97,13 @@ def _call(fn: Callable[[], bool]) -> tuple[bool | None, str | None]:
     return r, None
 
 
-def _run_gate(gate: PreflightGate) -> PreflightGateOutcome:
+def _run_gate(gate: PreflightGate, deadline: float) -> PreflightGateOutcome:
     t0 = time.monotonic()
+    gate_deadline = min(deadline, t0 + gate.budget_s)
     reasons: list[str] = []
     for c in gate.canaries:
+        if time.monotonic() > gate_deadline:
+            break
         r, problem = _call(c.check)
         if problem:
             reasons.append(f"canary {c.name!r} {problem}")
@@ -108,17 +111,21 @@ def _run_gate(gate: PreflightGate) -> PreflightGateOutcome:
             reasons.append(f"canary {c.name!r} expected {'pass' if c.expect_pass else 'fail'}, got {'pass' if r else 'fail'}")
     canary_ok = not reasons
     result: bool | None = None
-    if canary_ok:
+    if canary_ok and time.monotonic() <= gate_deadline:
         result, problem = _call(gate.check)
         if problem:
             canary_ok = False
             reasons.append(f"check {problem}")
         elif not result:
             reasons.append("check failed")
-    elapsed = time.monotonic() - t0
-    if elapsed > gate.budget_s:
+    end = time.monotonic()
+    elapsed = end - t0
+    if end > t0 + gate.budget_s:
         canary_ok = False
         reasons.append(f"budget overrun: {elapsed:.3f}s > {gate.budget_s:g}s")
+    if end > deadline:
+        canary_ok = False
+        reasons.append("total budget overrun")
     passed = canary_ok and result is True
     return PreflightGateOutcome(gate.name, passed, canary_ok, result if canary_ok else None, elapsed, tuple(reasons))
 
@@ -133,12 +140,13 @@ def run_preflight(gates: Sequence[PreflightGate], *, total_budget_s: float = 300
             or not math.isfinite(total_budget_s) or total_budget_s <= 0):
         raise PreflightCanaryError("total_budget_s must be a finite number > 0")
     t0 = time.monotonic()
+    deadline = t0 + total_budget_s
     outcomes: list[PreflightGateOutcome] = []
     for g in gates:
-        if time.monotonic() - t0 > total_budget_s:
+        if time.monotonic() > deadline:
             outcomes.append(PreflightGateOutcome(g.name, False, False, None, 0.0, ("total budget exhausted before this gate ran",)))
             continue
-        outcomes.append(_run_gate(g))
+        outcomes.append(_run_gate(g, deadline))
     elapsed = time.monotonic() - t0
     if elapsed > total_budget_s:
         outcomes = [o if not o.passed else PreflightGateOutcome(o.name, False, False, None, o.elapsed_s,

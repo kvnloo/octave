@@ -1,5 +1,6 @@
 import time
 import unittest
+from unittest.mock import patch
 
 from octave import (CanaryCase, PreflightCanaryError, PreflightGate, PreflightReport, run_preflight)
 
@@ -86,6 +87,28 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse(rep.passed)
         self.assertTrue(all(not o.passed for o in rep.outcomes))
         self.assertTrue(any("total budget" in r for o in rep.outcomes for r in o.reasons))
+
+    def test_does_not_start_checks_after_either_budget_expires(self):
+        for gate_budget, total_budget in ((1, 10), (10, 1)):
+            with self.subTest(gate_budget=gate_budget):
+                now = 0.0
+                calls = []
+
+                def slow():
+                    nonlocal now
+                    now = 2.0
+                    return True
+
+                def observe():
+                    calls.append("unexpected call")
+                    return False
+
+                g = PreflightGate("g", observe, (CanaryCase("slow", slow, True),
+                                                CanaryCase("later", observe, False)), gate_budget)
+                with patch("octave.preflight.time.monotonic", side_effect=lambda: now):
+                    rep = run_preflight([g], total_budget_s=total_budget)
+                self.assertFalse(rep.passed)
+                self.assertEqual(calls, [])
 
     def test_declaration_is_fail_closed(self):
         p, n = CanaryCase("p", lambda: True, True), CanaryCase("n", lambda: False, False)
