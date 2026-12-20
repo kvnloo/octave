@@ -7,7 +7,6 @@ and deployed cost-per-correct dominance before ratcheting the search base. Pure 
 """
 from __future__ import annotations
 
-import hashlib
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,7 +14,7 @@ from typing import Sequence
 
 from .admission import sha256_file
 from .evidence import KEEP
-from .items import FailureBucket, ItemLedgerError, ItemRecord, classify_failure
+from .items import ItemLedgerError, ItemRecord, classify_failure
 from .programs import ProgramGenome
 from .sequential import DeployedCertError, SequentialDeployedGate, SequentialResult
 from .splits import EvalSplit
@@ -63,18 +62,23 @@ def extract_amortization_targets(
     """
     if not base_records or not program_records:
         raise AmortizationError("base_records and program_records must be non-empty")
-    b_map = {r.item_id: r for r in base_records}
-    p_map = {r.item_id: r for r in program_records}
+    def index_train(records: Sequence[ItemRecord]) -> dict[str, ItemRecord]:
+        by_id: dict[str, ItemRecord] = {}
+        for record in records:
+            if record.split != EvalSplit.TRAIN:
+                raise AmortizationError(f"amortization extraction is strictly train-only; got split={record.split!r}")
+            if record.item_id in by_id:
+                raise AmortizationError(f"duplicate training item_id: {record.item_id}")
+            by_id[record.item_id] = record
+        return by_id
+
+    b_map, p_map = index_train(base_records), index_train(program_records)
     if set(b_map) != set(p_map):
         raise AmortizationError("base_records and program_records must cover identical item_ids")
 
     targets: list[AmortizationTarget] = []
     for iid in sorted(b_map):
         br, pr = b_map[iid], p_map[iid]
-        if br.split != EvalSplit.TRAIN.value or pr.split != EvalSplit.TRAIN.value:
-            raise AmortizationError(
-                f"amortization extraction is strictly train-only; got split={br.split!r}/{pr.split!r} on {iid}"
-            )
         if pr.outcome - br.outcome >= min_gain:
             targets.append(AmortizationTarget(
                 item_id=iid,
@@ -110,10 +114,11 @@ def admit_amortized_adapter(
     if actual_sha != expected_adapter_sha256:
         raise AmortizationError(f"adapter SHA mismatch: expected {expected_adapter_sha256}, got {actual_sha}")
 
-    # Require held-out (non-train) evaluation records for admission!
-    for r in amortized_records:
-        if r.split == EvalSplit.TRAIN.value:
-            raise AmortizationError("cannot admit an amortized adapter on train-split records")
+    held_out = (EvalSplit.VAL, EvalSplit.CERT)
+    if any(r.split not in held_out for records in (champion_program_records, amortized_records) for r in records):
+        raise AmortizationError("adapter admission requires val or cert records in both arms")
+    if {r.item_id: r.split for r in champion_program_records} != {r.item_id: r.split for r in amortized_records}:
+        raise AmortizationError("adapter admission requires identical item_ids and splits in both arms")
 
     gate = SequentialDeployedGate(
         required_deploy_precision=deployed_precision,
@@ -127,7 +132,7 @@ def admit_amortized_adapter(
             champion_program_records,
             amortized_records,
             candidate_deploy_precision=deployed_precision,
-            mode="accuracy_or_pareto",
+            mode="pareto_only",
         )
     except (DeployedCertError, ItemLedgerError) as e:
         raise AmortizationError(f"deployed certification failed: {e}") from None

@@ -294,6 +294,52 @@ class SequentialDeployedCertAndAmortizationTests(unittest.TestCase):
             self.assertEqual(receipt.ratcheted_program.deploy_precision, "q4+fp16_lora")
             self.assertEqual(receipt.write_back.kind, "amortized_adapter_ratchet")
 
+    def test_amortization_rejects_duplicate_training_items(self):
+        base = _rec(0, split="train")
+        program = _rec(0, split="train", outcome=1.0)
+        for inputs in (
+            ([_rec(0, split="val"), base], [program]),
+            ([base], [_rec(0, split="val"), program]),
+            ([base, base], [program]),
+            ([base], [program, program]),
+        ):
+            with self.subTest(inputs=inputs), self.assertRaises(AmortizationError):
+                extract_amortization_targets(*inputs)
+
+    def test_amortization_requires_matched_held_out_cost_win(self):
+        with tempfile.TemporaryDirectory() as d:
+            adapter = Path(d) / "overlay.bin"
+            adapter.write_bytes(b"overlay")
+            sha = sha256_file(adapter)
+            genome = ProgramGenome(model_tier="small", deploy_precision="q4")
+            base = [_rec(i, outcome=float(i < 20), cost=1.0) for i in range(40)]
+            cheaper = [_rec(i, outcome=float(i < 20), cost=0.5, artifact_sha=sha) for i in range(40)]
+            costly = [_rec(i, outcome=1.0, cost=4.0, artifact_sha=sha) for i in range(40)]
+            equal_cost = [_rec(i, outcome=1.0, cost=2.0, artifact_sha=sha) for i in range(40)]
+            cases = {
+                "higher cost per correct": (base, costly),
+                "no cost reduction": (base, equal_cost),
+                "training champion": ([_rec(i, split="train", outcome=float(i < 20), cost=1.0)
+                                       for i in range(40)], cheaper),
+                "different held-out split": ([_rec(i, split="cert", outcome=float(i < 20), cost=1.0)
+                                             for i in range(40)], cheaper),
+                "unknown split": (base, [_rec(i, split="unknown", outcome=float(i < 20), cost=0.5,
+                                              artifact_sha=sha) for i in range(40)]),
+            }
+            for label, (champion, candidate) in cases.items():
+                with self.subTest(label=label), self.assertRaises(AmortizationError):
+                    admit_amortized_adapter(
+                        adapter, expected_adapter_sha256=sha, base_genome=genome,
+                        champion_program_records=champion, amortized_records=candidate,
+                        min_cost_reduction=0.0,
+                    )
+            winner = admit_amortized_adapter(
+                adapter, expected_adapter_sha256=sha, base_genome=genome,
+                champion_program_records=base, amortized_records=cheaper,
+            )
+            self.assertTrue(winner.admitted)
+            self.assertEqual(winner.cert.cost_reduction_frac, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

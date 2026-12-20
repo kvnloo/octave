@@ -101,7 +101,9 @@ class SequentialDeployedGate:
         candidate_deploy_precision: str,
         mode: str = "accuracy_or_pareto",
     ) -> SequentialResult:
-        """Fail-closed certification over matched pooled per-item records."""
+        """Certify matched records via accuracy, Pareto cost, or either path."""
+        if mode not in ("accuracy_only", "pareto_only", "accuracy_or_pareto"):
+            raise DeployedCertError(f"unknown deployed certification mode: {mode!r}")
         if candidate_deploy_precision != self.required_deploy_precision:
             raise DeployedCertError(
                 f"proxy artifact refused: got deploy_precision={candidate_deploy_precision!r}, "
@@ -146,13 +148,14 @@ class SequentialDeployedGate:
         acc_win = (lo > self.min_acc_gain and p < self.alpha) or (eval_e >= 1.0 / self.alpha and lo > self.min_acc_gain)
         # Path 2: Pareto cost-per-correct improvement at non-inferior pooled accuracy
         pareto_win = (
-            mode == "accuracy_or_pareto"
+            mode != "accuracy_only"
+            and cost_red > 0.0
             and cost_red >= self.min_cost_reduction
             and lo >= -self.max_acc_loss_for_cost_win
             and acc_delta >= -self.max_acc_loss_for_cost_win
         )
 
-        if acc_win:
+        if mode != "pareto_only" and acc_win:
             verdict, reason = KEEP, "pooled deployed accuracy gain certified"
         elif pareto_win:
             verdict, reason = KEEP, f"deployed Pareto cost reduction {cost_red:.1%} at non-inferior accuracy"
