@@ -202,7 +202,39 @@ the sanity check. The survivors of the last rung are finalists, best first. They
 through `OctaveEngine.step` (Tier-B and admission). `NicheProtectedFunnel.for_engine(engine, rungs)` reuses
 the engine's cut-list, direction, inspector and archive axes.
 
-## 11. Octave-X: per-item headroom, program search, deployed sequential certification and amortization (`items.py`, `programs.py`, `sequential.py`, `amortize.py`)
+## 11. Clustered evidence, A/A calibration, signed fixtures and preflight (`evidence.py`, `reducer.py`, `preflight.py`)
+
+**Clusters are the unit of evidence.** Items from one source group are correlated, so 64 rows from 4 groups are
+about 4 observations. `decide_clustered(pairs)` takes `(group_id, gain)` pairs, collapses each group to its mean
+(equal weight, whatever its item count) and decides on those. `KEEP` needs `n_clusters >= min_clusters`, a
+cluster-bootstrap `ci_low > min_effect` and a Holm-adjusted one-sided sign-flip `p < p_alpha`; `REJECT` needs
+enough clusters and `ci_high <= min_effect`; everything else, including unusable data, is `INCONCLUSIVE`.
+Pieces are public: `cluster_means`, `cluster_bootstrap_ci` (SplitMix64 + Lemire multiply-shift, type-7
+quantiles, so `q(-x, p) == -q(x, 1-p)`), `exact_signflip_pvalue` (Gray-code walk over all 2^S patterns when
+`S <= exact_max`, else `(hits + 1) / (n_mc + 1)` on a seeded stream), `holm_adjust` (`m = max(family_size, len)`,
+so untested family members count as `p = 1`) and `leave_largest_cluster_out` (drops the biggest cluster, reports
+the re-estimate and the leave-one-out range; audit only, never upgrades a verdict).
+
+**A/A calibration.** `aa_calibrate(pairs_a, pairs_b=None, min_effect=...)` runs the measurement against itself:
+`|mean difference|` and the CI half-width must each stay under `max_noise_ratio * min_effect`, and
+`decide_clustered` must not emit `KEEP` on the null. With `reference_pairs` (A/A differences from a larger pool)
+it also reports `mde_half_width`, the sampling half-width of an S-cluster mean, and fails when S clusters cannot
+resolve `min_effect`, so an underpowered evaluation is caught before it is paid for.
+
+**Signed replay fixtures.** `sign_fixture` is SHA-256 over the canonical JSON of every key but `signature`;
+`verify_reducer_fixture(reducer, fixture, rtol=, atol=)` replays `{reducer_id, reducer_identity, raw, expected,
+signature}` and raises `ReducerError` on a bad signature, a different reducer id or identity, invalid raw rows,
+a key mismatch or any metric off by more than `atol + rtol * |expected|`. Like `raw_digest` it shows
+consistency, not authorship.
+
+**Canary-verified preflight.** `PreflightGate(name, check, canaries, budget_s)` must carry at least one canary
+that has to pass and one that has to fail. `run_preflight` runs all canaries before the real check; a canary
+that disagrees, raises, returns a non-bool or overruns marks the verifier broken (`canary_ok=False`,
+`passed=False`) and the target check is not run. A constant-pass check dies on its negative canary. Budgets are
+measured after each call returns (stdlib cannot preempt a stuck call); gates left unrun when the total budget is
+spent fail.
+
+## 12. Octave-X: per-item headroom, program search, deployed sequential certification and amortization (`items.py`, `programs.py`, `sequential.py`, `amortize.py`)
 
 Four additive modules extend octave from local parameter hill-climbing into a ceiling-breaking optimization ratchet (`search -> certify -> amortize -> ratchet`) while keeping the core ABBA ledger, cut-list and SHA-256 admission untouched:
 
