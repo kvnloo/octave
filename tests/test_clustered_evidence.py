@@ -239,6 +239,15 @@ class AACalibrationTests(unittest.TestCase):
         self.assertFalse(r.null_not_keep)
         self.assertFalse(r.ok)
 
+    def test_small_systematic_null_bias_fails_in_both_arm_orders(self):
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                diffs = [(f"g{i}", sign * (0.005 + 0.0001 * i)) for i in range(12)]
+                r = aa_calibrate(diffs, min_effect=0.1)
+                self.assertTrue(r.identity_ok and r.noise_ok)
+                self.assertEqual(r.null_verdict, KEEP)
+                self.assertFalse(r.ok)
+
     def test_mde_reports_whether_cluster_count_suffices(self):
         ref = [(f"r{i:03d}", 0.05 * ((i % 7) - 3) / 3) for i in range(70)]
         few = aa_calibrate(self.quiet(2), min_effect=0.02, reference_pairs=ref)

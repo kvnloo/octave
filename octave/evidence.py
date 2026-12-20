@@ -442,7 +442,8 @@ def aa_calibrate(pairs_a: Sequence[tuple[str, float]], pairs_b: Sequence[tuple[s
     ``pairs_b is None``: each ``(group, v)`` in ``pairs_a`` is already an A/A difference. Otherwise both arms must
     cover the identical cluster set and the cluster differences are ``a - b``. Passes only when the mean
     difference and the CI half-width are each at most ``max_noise_ratio * min_effect``, ``decide_clustered``
-    does not emit ``KEEP`` on the null, and (when ``reference_pairs`` gives A/A differences from a larger pool)
+    does not emit ``KEEP`` in either arm order (using ``alpha`` per direction), and (when ``reference_pairs``
+    gives A/A differences from a larger pool)
     the empirical half-width of an S-cluster mean, ``mde_half_width``, is below ``min_effect``.
     """
     min_effect = norm_num(min_effect, "min_effect")
@@ -470,16 +471,21 @@ def aa_calibrate(pairs_a: Sequence[tuple[str, float]], pairs_b: Sequence[tuple[s
     limit = ratio * min_effect
     identity_ok = abs(mean) <= limit
     noise_ok = half <= limit
-    null = decide_clustered(diffs, alpha=alpha, min_clusters=2, min_effect=0.0, n_boot=n_boot, seed=seed,
-                            with_llso=False)
-    null_not_keep = null.verdict != KEEP
+    null_verdict = decide_clustered(diffs, alpha=alpha, min_clusters=2, min_effect=0.0, n_boot=n_boot,
+                                    seed=seed, with_llso=False).verdict
+    if null_verdict != KEEP:
+        reverse = decide_clustered([(g, -d) for g, d in diffs], alpha=alpha, min_clusters=2, min_effect=0.0,
+                                   n_boot=n_boot, seed=seed, with_llso=False)
+        if reverse.verdict == KEEP:
+            null_verdict = KEEP
+    null_not_keep = null_verdict != KEEP
     reasons: list[str] = []
     if not identity_ok:
         reasons.append(f"|mean A/A difference| {abs(mean):.6g} > noise limit {limit:.6g}")
     if not noise_ok:
         reasons.append(f"A/A CI half-width {half:.6g} > noise limit {limit:.6g}")
     if not null_not_keep:
-        reasons.append("decision rule emitted KEEP on an A/A null")
+        reasons.append("decision rule emitted KEEP on an A/A null in at least one arm order")
     mde_half = mde_ok = None
     if reference_pairs is not None:
         ref = [m for _, m, _ in cluster_means(reference_pairs)]
@@ -492,7 +498,7 @@ def aa_calibrate(pairs_a: Sequence[tuple[str, float]], pairs_b: Sequence[tuple[s
             reasons.append(f"{s} clusters give half-width {mde_half:.6g} >= min_effect {min_effect:.6g}: "
                            "cannot detect the required effect")
     ok = identity_ok and noise_ok and null_not_keep and mde_ok is not False
-    return AACalibrationResult(ok, s, mean, lo, hi, half, limit, identity_ok, noise_ok, null.verdict,
+    return AACalibrationResult(ok, s, mean, lo, hi, half, limit, identity_ok, noise_ok, null_verdict,
                                null_not_keep, mde_half, mde_ok, tuple(reasons))
 
 
