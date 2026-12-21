@@ -14,7 +14,8 @@ propose -> CUT-LIST -> build -> Tier-S screen -> Tier-B ABBA holdout -> MAP-Elit
 
 | Module | What it owns |
 |---|---|
-| `octave.timescales` | Octave ladder `O0_NANO .. O4_META` (or your own), cadence, per-octave budgets, upward escalation on stall, downward write-back contracts |
+| `octave.timescales` | [Measured runtime ladder](docs/ARCHITECTURE.md#1-timescales-timescalespy), fixed policy on explicit override, budgets, escalation and write-back |
+| `octave.timing` | Counter calibration and bounded repeatable batch probes; distinguishes direct batch time from amortized throughput |
 | `octave.cutlist` | Declarative regex / token / flag / policy bans, each with a reason and evidence citation; Markdown + JSON loading; introspection-cheat presets |
 | `octave.evidence` | ABBA / ABAB interleaving, paired bootstrap 95% CI, exact and Monte-Carlo sign tests, KEEP / REJECT / INCONCLUSIVE gate, append-only `decision.tsv`, immutable SQLite WAL `EvidenceLedger` |
 | `octave.admission` | SHA-256 admission (KEEP and cut-list passed and hash matches), content-addressed releases, atomic `current` symlink, rollback |

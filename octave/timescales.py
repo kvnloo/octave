@@ -1,7 +1,7 @@
 """Logarithmic octave ladder and multi-timescale scheduler.
 
 Every optimization loop runs at some timescale. An *octave* is one band of that
-ladder, each roughly 1000x slower than the one below. Faster octaves screen, slower
+ladder. Adaptive bands follow measured work; names are stable IDs. Faster octaves screen, slower
 octaves certify. Two contracts connect them:
 
 * **Escalation (up):** an octave that misses ``stall_after`` cycles in a row hands
@@ -14,9 +14,13 @@ The scheduler is a pure state machine with an injectable clock; it never sleeps.
 from __future__ import annotations
 
 import math
+import sys
 import time
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, replace
 from typing import Callable, Iterable, Sequence
+
+from .timing import SAMPLES, BatchTimer, BatchTiming, UnresolvedTiming, stable_median
 
 INF = math.inf
 
@@ -110,7 +114,7 @@ class Ladder:
 
 
 def default_ladder() -> Ladder:
-    """O0 nano (ns-us) .. O4 meta (weeks+)."""
+    """Legacy fixed policy; pass explicitly for reproducible static bands."""
     h = 3600.0
     return Ladder([
         Octave("O0_NANO", 0, 1e-9, 1e-6, 1e-7, 1e-7, stall_after=8),
@@ -156,12 +160,109 @@ class _State:
 class Scheduler:
     """Tracks cadence, per-octave budgets, escalation and write-back contracts."""
 
-    def __init__(self, ladder: Ladder = DEFAULT_LADDER, clock: Callable[[], float] = time.monotonic):
-        self.ladder = ladder
-        self.clock = clock
-        self._state = {o.name: _State() for o in ladder}
+    def __init__(self, ladder: Ladder | None = None, clock: Callable[[], float] | None = None,
+                 *, timer: BatchTimer | None = None):
+        # An explicit ladder or legacy seconds clock pins the original policy.
+        # Never calibrate an injected clock against an unrelated host clock.
+        self.ladder = ladder if ladder is not None else DEFAULT_LADDER
+        self.clock = time.monotonic if clock is None else clock
+        self._timer: BatchTimer | None = None
+        self._stable: dict[str, tuple[float, ...]] = {}
+        self._mode = "pinned"
+        self._recent = {o.name: deque(maxlen=SAMPLES) for o in self.ladder}
+        if ladder is None and clock is None:
+            try:
+                self._timer = timer if timer is not None else BatchTimer()
+                if self._timer.window_s > sys.float_info.max / 2**len(self.ladder):
+                    raise UnresolvedTiming("counter window out of range for ladder")
+            except UnresolvedTiming:
+                self._timer = None
+                self._mode = "unresolved"
+            else:
+                self._mode = "adaptive"
+                self.clock = self._timer.now
+                self._fit()
+        elif timer is not None:
+            raise ValueError("timer cannot override a pinned ladder or clock")
+        self._state = {o.name: _State() for o in self.ladder}
         self.events: list[Event] = []
         self.write_backs: list[WriteBack] = []
+
+    # -- calibration --------------------------------------------------------
+    def start_interval(self) -> Callable[[], float]:
+        """Return an elapsed-seconds reader. A pinned cadence clock must not bypass charging."""
+        if self._timer is None:
+            start = time.monotonic_ns()
+            return lambda: (time.monotonic_ns() - start) * 1e-9
+        timer = self._timer
+        start = timer._read()
+        return lambda: (timer._read() - start) * timer.tick_s
+
+    def _center(self, name: str) -> float | None:
+        if self._timer is None:
+            return None
+        return stable_median(self._stable.get(name, ()), self._timer.window_s)
+
+    def _fit(self) -> None:
+        """Fit log boundaries, preserving IDs, budget ceilings and scheduler state."""
+        if self._timer is None:
+            return
+        floor = self._timer.window_s
+        policy = DEFAULT_LADDER.octaves
+        centers = [self._center(o.name) for o in policy]
+        periods = [t or (floor if not o.index else o.period_s) for o, t in zip(policy, centers)]
+        # Make room for a measured slower tier even if its faster neighbour is cold.
+        for i in reversed(range(len(periods) - 1)):
+            if centers[i] is None:
+                periods[i] = min(periods[i], periods[i + 1] / 2)
+        # Overlapping/reversed costs cannot reverse the order of trust.
+        periods[0] = max(floor, periods[0])
+        for i in range(1, len(periods)):
+            periods[i] = max(periods[i], 2 * periods[i - 1])
+        edges = [floor] + [math.sqrt(a) * math.sqrt(b) for a, b in zip(periods, periods[1:])] + [INF]
+        self.ladder = Ladder([replace(o, min_s=edges[i], max_s=edges[i + 1], period_s=periods[i])
+                              for i, o in enumerate(policy)])
+
+    def observe(self, name: str, elapsed_s: float) -> None:
+        """Report one complete cycle or batch, never a per-operation quotient or partial charge."""
+        self.ladder.get(name)
+        if (isinstance(elapsed_s, bool) or not math.isfinite(elapsed_s)
+                or not 0 <= elapsed_s <= sys.float_info.max / 2**len(DEFAULT_LADDER)):
+            raise ValueError("invalid elapsed time")
+        if self._timer is not None:
+            self._recent[name].append(elapsed_s)
+            recent = tuple(self._recent[name])
+            if stable_median(recent, self._timer.window_s) is not None:
+                self._stable[name] = recent
+                self._fit()
+
+    def measure(self, name: str, run_batch: Callable[[int], object], *, max_ops: int,
+                start_ops: int = 1, sync: Callable[[], object] | None = None) -> BatchTiming:
+        """Fit a role using repeatable work. Caller owns the probe budget and correctness."""
+        self.ladder.get(name)
+        if self._timer is None:
+            raise UnresolvedTiming("adaptive timer unavailable")
+        result = self._timer.measure(run_batch, max_ops=max_ops, start_ops=start_ops, sync=sync)
+        for sample in result.samples_s:
+            self.observe(name, sample)
+        return result
+
+    def timing(self) -> dict:
+        """Measured centers and the effective (order-constrained) cadence, in seconds."""
+        bands = {}
+        for o in self.ladder:
+            center = self._center(o.name)
+            source = "measured" if center is not None else "policy"
+            if self._timer is not None and o.index == 0 and center is None:
+                source = "clock_window"
+            if center is not None and self._stable[o.name] != tuple(self._recent[o.name]):
+                source = "last_stable"
+            bands[o.name] = {"samples_s": list(self._recent[o.name]), "median_s": center,
+                             "fitted_samples_s": list(self._stable.get(o.name, ())),
+                             "budget_s": o.budget_s,
+                             "source": source, "period_s": o.period_s, "min_s": o.min_s,
+                             "max_s": o.max_s if math.isfinite(o.max_s) else None}
+        return {"mode": self._mode, "clock": self._timer.profile() if self._timer else None, "bands": bands}
 
     # -- cadence ------------------------------------------------------------
     def due(self) -> list[Octave]:

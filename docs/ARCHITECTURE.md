@@ -2,16 +2,56 @@
 
 ## Idea
 
-Optimization loops run at very different speeds: a micro-benchmark tweak takes seconds, a full certification
-takes minutes, a structural redesign takes days. octave puts them on one **log-spaced ladder** so each loop
+The cost of a screen or a paired comparison depends on the counter, runtime, target and input. octave puts them on one **log-spaced ladder** so each loop
 runs at its natural cadence, spends a bounded budget, escalates upward when it stalls, and hands verified
 results back downward.
 
 ## 1. Timescales (`timescales.py`)
 
 `Ladder` is an ordered, non-overlapping set of `Octave(name, index, min_s, max_s, period_s, budget_s,
-stall_after)`. The default ladder is `O0_NANO, O1_MICRO, O2_MESO, O3_MACRO, O4_META`; `Ladder.logarithmic(n,
-start_s, ratio)` builds custom ones.
+stall_after)`. `O0_NANO, O1_MICRO, O2_MESO, O3_MACRO, O4_META` are stable role IDs, **not** units or
+claims about hardware. `Scheduler()` and `OctaveEngine()` fit bands locally; pass `ladder=DEFAULT_LADDER`
+to pin the legacy policy, or `Ladder.logarithmic(n, start_s, ratio)` for custom bands. An explicit
+seconds `clock=` also pins policy. For adaptive timing on another counter, supply `Scheduler(timer=
+BatchTimer(counter, tick_s=seconds_per_unit))`. Counter values must be monotonic integers.
+
+1. Sample 4,096 consecutive deltas (default `perf_counter_ns`). The minimum positive step and median read
+   spacing are empirical, not physical resolution. Use **100 times the larger** as a minimum observation
+   window, a signal heuristic, not a precision guarantee. A failed initial probe leaves policy in place
+   with mode `unresolved`, not a measured result.
+2. O0 starts at that window. A cold higher role uses its policy period until it has evidence. During
+   ordinary steps the engine observes successful Tier-S evaluations (including checks/build) and completed
+   Tier-B paired runs (including analysis), not individual operations. A shared role fits S only. No added
+   target calls, hidden certification reads or new admission criteria. For other roles call
+   `sched.observe(name, elapsed_s)` on **complete** cycles. A higher role without samples is not evidence
+   that a slower meta loop ran.
+3. Fit the rolling median of five durations, each at least the window, with the middle three spanning at
+   most 20% of the median. Hold the last stable fit on noise. Preserve order: bring cold faster neighbours
+   down if needed, then space effective periods by at least a factor of two, with geometric boundaries.
+   This constrains scheduling, not the measured values. Never enlarge budget ceilings to match a period.
+4. `sched.timing()` or `engine.status()["timescales"]` separates clock, recent and fitted samples,
+   medians, sources and effective periods. Fits are instance-local; a fresh process starts cold. `due()`
+   uses the fitted periods. `run()` remains caller-paced and passes the current band to the proposer;
+   neither sleeps nor adjusts external job timers.
+
+For a repeatable inner loop, warm up and check correctness separately, then use a **bounded** probe:
+
+```python
+from octave import Scheduler
+
+sched = Scheduler()
+# run_batch(n) does exactly n operations; pass sync=completion_fence for asynchronous work.
+result = sched.measure("O0_NANO", run_batch, max_ops=65536)
+print(result.to_dict(), sched.timing())
+```
+
+This explicit probe spends the caller's experimental budget (not an implicit scheduler charge). It tries
+five runs per size, doubling from `start_ops=1` to `max_ops` **per call**. A fence runs before timing and
+again inside the interval at completion. Short or noisy batches at the cap raise `UnresolvedTiming`;
+do not rank them. Use `BatchTimer.measure` directly for diagnostics without fitting a scheduler.
+`batch_s` is measured; `per_op_s` for a batch is **amortized throughput** including overhead. Even if
+it formats as ps or fs, it is not a directly timed event, an instruction latency or a scheduling period.
+Never repeat stateful operations or held-out evaluations just to calibrate.
 
 `Scheduler`:
 

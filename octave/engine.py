@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
@@ -19,7 +18,7 @@ from .evidence import (CertBudgetExhausted, CertError, CertPanel, CertResult, De
 from ._canon import canon_json, sha256_text
 from .reducer import RawObservation, ReducerError, ReducerSpec, raw_digest, reduce_metrics
 from .splits import OPTIMIZABLE, EvalSplit, SplitPlan, SplitPolicyError, verify_disjoint
-from .timescales import DEFAULT_LADDER, Ladder, Scheduler
+from .timescales import Ladder, Scheduler
 
 def _clean(x):
     """JSON-safe copy: non-finite floats become None so receipts always serialize."""
@@ -48,7 +47,7 @@ class StepResult:
 
 class OctaveEngine:
     def __init__(self, adapter: TargetAdapter, workdir: str | Path, *, cutlist: CutList | None = None,
-                 funnel: FunnelConfig | None = None, ladder: Ladder = DEFAULT_LADDER,
+                 funnel: FunnelConfig | None = None, ladder: Ladder | None = None,
                  scheduler: Scheduler | None = None, tier_s_octave: str | None = None,
                  tier_b_octave: str | None = None, tuning_seeds: Sequence[int] = (0,),
                  constraints: Sequence[ConstraintSpec] | None = None, reducer: ReducerSpec | None = None,
@@ -63,9 +62,10 @@ class OctaveEngine:
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.cutlist = cutlist if cutlist is not None else default_cutlist()
         self.funnel = Funnel(funnel or FunnelConfig(), adapter.lower_is_better)
-        self.ladder = ladder
         self.sched = scheduler or Scheduler(ladder)
-        octs = list(ladder)
+        if ladder is not None and self.sched.ladder.octaves != ladder.octaves:
+            raise ValueError("scheduler and ladder disagree")
+        octs = list(self.ladder)
         self.tier_s_octave = tier_s_octave or octs[min(1, len(octs) - 1)].name
         self.tier_b_octave = tier_b_octave or octs[min(2, len(octs) - 1)].name
         self.level = self.tier_s_octave
@@ -81,6 +81,10 @@ class OctaveEngine:
         self._champ_s: float | None = None
         if self.promoter.current_sha():
             self._refresh_champion()
+
+    @property
+    def ladder(self) -> Ladder:
+        return self.sched.ladder
 
     # ------------------------------------------------------------ lifecycle
     def close(self) -> None:
@@ -207,8 +211,8 @@ class OctaveEngine:
         self._require_optimizable()
         base = self.champion_sha()
         src_sha = sha256_bytes(source)
-        t0 = time.monotonic()
         self.sched.begin_cycle(self.tier_s_octave)
+        screen_elapsed = self.sched.start_interval()
         # 1. cut-list (before any compile or benchmark spend)
         rep = self.cutlist.check(*self._inspect(source))
         if not rep.passed:
@@ -228,7 +232,10 @@ class OctaveEngine:
         (self._sources / sha).write_bytes(source)
         # 3. Tier-S screen (hard guards first: a guard breach is fatal however good the primary metric looks)
         ms = self.adapter.eval_tier_s(b.artifact)
-        self.sched.charge(self.tier_s_octave, time.monotonic() - t0)
+        screen_s = screen_elapsed()
+        self.sched.charge(self.tier_s_octave, screen_s)
+        if ms.ok:
+            self.sched.observe(self.tier_s_octave, screen_s)
         ms_metrics: dict = {}
         ms_ev = None
         if ms.ok and (self.constraints or self.reducer is not None):
@@ -254,7 +261,9 @@ class OctaveEngine:
                       reason=why)
             return self._finish(StepResult("tier_s", REJECT, candidate_sha256=sha, reason=why))
         # 4. Tier-B: interleaved ABBA/ABAB on holdout seeds, vs the live (hash-verified) champion
-        t1 = time.monotonic()
+        if self.tier_b_octave != self.tier_s_octave:
+            self.sched.begin_cycle(self.tier_b_octave)
+        paired_elapsed = self.sched.start_interval()
         champ_art = self.champion_artifact()
         cand_metrics: list = []
         cand_ev: list = []
@@ -273,7 +282,10 @@ class OctaveEngine:
         except EvaluationError as e:
             self._log(sha, base, self.tier_b_octave, "tier_b", REJECT, {"error": str(e)}, reason="eval failure")
             return self._finish(StepResult("tier_b", REJECT, candidate_sha256=sha, reason="eval failure (fail-closed)"))
-        self.sched.charge(self.tier_b_octave, time.monotonic() - t1)
+        paired_s = paired_elapsed()
+        self.sched.charge(self.tier_b_octave, paired_s)
+        if self.tier_b_octave != self.tier_s_octave:
+            self.sched.observe(self.tier_b_octave, paired_s)
         d = fr.decision
         verdict, reasons = d.verdict, list(d.reasons)
         receipt = {"verdict": verdict, "candidate_sha256": sha, "baseline_sha256": base,
@@ -403,7 +415,7 @@ class OctaveEngine:
         return {"champion": self.promoter.current_sha(), "promotions": self.promoter.stack(),
                 "ledger_rows": self.ledger.count(), "verdicts": self.ledger.verdict_counts(),
                 "archive_cells": self.archive.coverage(), "archive_best": self.archive.best(),
-                "level": self.level, "champion_tier_s": self._champ_s}
+                "level": self.level, "champion_tier_s": self._champ_s, "timescales": self.sched.timing()}
 
 
 def receipt_ref(receipt: dict) -> str:
