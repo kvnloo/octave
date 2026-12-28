@@ -349,6 +349,11 @@ canvas) taught:
 - *Test the ruler on several inputs, while the computer is busy.* Two hand-picked boards looked steady when the six in
   the trial were not. `against_itself` in `check.json` holds every pair, and the refusal names the worst seed. Here the
   spread fell from 1.4-2.4% to 0.2%.
+- *Ask someone else to cheat.* A reviewer who had not built the judge found that drawing only every second move would
+  pass: 43% less work, every picture identical. The judge now checks that each move is on screen in the very next frame,
+  and that version is one of its known-bad examples.
+- *Count the way in.* Reading the "opening" cost before the data arrives lets a candidate do its work while people wait
+  for the data. Read it when the thing is ready to use.
 - *Cover the middle.* This rubric looked at the board far out and close up. A change that won 20 of 20 boards by 22% in
   total still made moving slower at half size on some of them. Vary the input between the two ends too.
 - *Take a rule's slack from the start alone.* Moved by 1/500 of a dot, an untouched picture differs from itself in

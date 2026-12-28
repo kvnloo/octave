@@ -255,7 +255,8 @@ class OctaveEngine:
                            "reason": why}, reason=why)
                 return self._finish(StepResult("guard", REJECT, candidate_sha256=sha, reason=why))
         if not ms.ok or not self.funnel.screen(self._champ_s, ms.value):
-            why = ms.detail or f"tier-S {ms.value:.6g} did not beat champion {self._champ_s:.6g}"
+            why = ms.detail or (f"tier-S {ms.value:.6g} is not {self.funnel.cfg.screen_gain:.2%} better than "
+                                f"champion {self._champ_s:.6g}")
             self._log(sha, base, self.tier_s_octave, "tier_s", REJECT,
                       {"champion": self._champ_s, "candidate": ms.value if ms.ok else None, "reason": why},
                       reason=why)
