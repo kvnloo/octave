@@ -357,10 +357,15 @@ canvas) taught:
   and that version is one of its known-bad examples.
 - *Count the way in.* Reading the "opening" cost before the data arrives lets a candidate do its work while people wait
   for the data. Read it when the thing is ready to use.
-- *Do not photograph a coin flip.* At exactly 33% size, rows of text fell right between two dots, and the untouched app
-  drew them one dot up or down depending on where the board was. The proof is the start alone, moved by whole dots; the
-  repair is an uneven size, which is also what a pinch leaves behind. The same picture then found a real twitch at 30%
-  on 1 board in 13, so the change was narrowed, not the rule.
+- *Send what people really send.* The judge scrolled in even steps only, so the board always came to rest on a whole dot.
+  A change won 45% on twelve unseen boards. Real trackpads send odd steps too, and with those the same change won 1% to
+  14%: a layer that lands between two dots is drawn again. Unseen inputs do not help when they all share the mistake.
+  List how real use varies (here: size of a step, finger or trackpad, how sharp the screen is) and let the seed draw
+  each. A pretended sharp screen redrew at other moments than a real one, so the browser itself is started that way.
+- *Do not photograph a coin flip.* Now and then a whole row of text falls right between two dots. The untouched app, moved
+  by 1/5000 of a dot, then differs from itself in exactly the dots a candidate was refused for. The proof is the start
+  alone; the repair is to accept any drawing the start itself gives within a hair of that spot. Whatever lies further
+  off still counts, and a version with its cards one dot aside is the example that proves it.
 - *The cheapest look needs a witness.* Keeping the lowest of several looks assumes other programs can only add work. One
   look in a trial came out 5% too cheap and moved the ruler from 0.2% to 1.9%. A look now counts only when another one
   repeats it. `check` caught this by refusing to lock.
@@ -369,6 +374,9 @@ canvas) taught:
 - *Take a rule's slack from the start alone.* Moved by 1/500 of a dot, an untouched picture differs from itself in
   hundreds of dots. Comparing small patches on average and large patches strictly refuses hidden shadows (which a
   dot-by-dot limit let through) and accepts rounding at the edges of letters.
+- *Ask the owner where "worse" begins.* Holding the board on whole dots while it slides keeps the win on every screen, but
+  puts it up to half a dot from its exact spot. No measurement can say whether that is worse. It takes one question with
+  two pictures side by side, before the trial, and the answer goes into the rule's `why`.
 - *A refused candidate is no reason to loosen a rule.* If the rule is wrong, show it on the start, restate it, add the
   cheats it must catch, and let the whole rubric earn its trial again from a fresh directory.
 - *Check that a known-bad example is bad.* One "cannot be dragged" example could still be dragged; only the trial
