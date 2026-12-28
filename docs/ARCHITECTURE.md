@@ -361,6 +361,9 @@ canvas) taught:
   drew them one dot up or down depending on where the board was. The proof is the start alone, moved by whole dots; the
   repair is an uneven size, which is also what a pinch leaves behind. The same picture then found a real twitch at 30%
   on 1 board in 13, so the change was narrowed, not the rule.
+- *The cheapest look needs a witness.* Keeping the lowest of several looks assumes other programs can only add work. One
+  look in a trial came out 5% too cheap and moved the ruler from 0.2% to 1.9%. A look now counts only when another one
+  repeats it. `check` caught this by refusing to lock.
 - *Cover the middle.* This rubric looked at the board far out and close up. A change that won 20 of 20 boards by 22% in
   total still made moving slower at half size on some of them. Vary the input between the two ends too.
 - *Take a rule's slack from the start alone.* Moved by 1/500 of a dot, an untouched picture differs from itself in
