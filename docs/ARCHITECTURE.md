@@ -341,12 +341,16 @@ canvas) taught:
 
 - *Fix the work, not the time.* Never "for N seconds". On a busy computer a browser merged two moves into one drawn
   frame, so a run looked 4% cheaper. An empty frame between moves ended that.
+- *Then let noise point one way.* Once nothing can be skipped, other programs can only add work. Look again until the two
+  cheapest looks agree within 1%, and keep the lower. Before the first step this would pick exactly the runs that
+  skipped work, so the order matters.
 - *Measure the first look.* A second pass in the same process was up to 35% cheaper, because letters were already drawn
-  at that size, and it flipped between two states. Start fresh, measure once, do that three times, keep the middle one:
-  one burst from another program then decides nothing.
+  at that size, and it flipped between two states. Start a fresh process for every look.
 - *Test the ruler on several inputs, while the computer is busy.* Two hand-picked boards looked steady when the six in
   the trial were not. `against_itself` in `check.json` holds every pair, and the refusal names the worst seed. Here the
-  spread fell from 1.4-2.4% to 0.4% at load 10.
+  spread fell from 1.4-2.4% to 0.2%.
+- *Cover the middle.* This rubric looked at the board far out and close up. A change that won 20 of 20 boards by 22% in
+  total still made moving slower at half size on some of them. Vary the input between the two ends too.
 - *Take a rule's slack from the start alone.* Moved by 1/500 of a dot, an untouched picture differs from itself in
   hundreds of dots. Comparing small patches on average and large patches strictly refuses hidden shadows (which a
   dot-by-dot limit let through) and accepts rounding at the edges of letters.
