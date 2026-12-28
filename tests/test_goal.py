@@ -226,6 +226,27 @@ class ClimbTests(Base):
         self.assertIn("hours", goal.stop_reason(g, [row], now=3600))
 
 
+class NextTests(Base):
+    WAIT = {"what": "first words", "now_s": 100.0, "could_be_s": 10.0, "per_day": 80, "proof": "chat log, 25 days"}
+
+    def test_the_wait_that_costs_the_person_most_comes_first(self):
+        rows = goal.worth({"goals": [
+            {"name": "smooth", "weight": 10, "waits": [{**self.WAIT, "what": "a slow frame", "now_s": .03, "could_be_s": .01, "per_day": 9000},
+                                                       {"what": "does it feel good"}]},
+            {"name": "answers", "weight": 5, "waits": [self.WAIT]}]})
+        self.assertEqual([r["what"] for r in rows], ["first words", "a slow frame", "does it feel good"])
+        self.assertEqual([r["timescale"] for r in rows], ["wait", "press", None])
+        self.assertAlmostEqual(rows[0]["saves_s_a_day"], 7200)
+
+    def test_guesses_are_refused(self):
+        for bad in ({"proof": ""}, {"could_be_s": 100.0}, {"could_be_s": None}, {"per_day": float("nan")}, {"now_s": -1}, {"climb": "nowhere"}):
+            with self.subTest(bad), self.assertRaises(goal.GoalError):
+                goal.worth({"goals": [{"name": "answers", "weight": 5, "waits": [{**self.WAIT, **bad}]}]}, self.root)
+        for bad in ({}, {"goals": []}, {"goals": [{"name": "x", "weight": 0, "waits": [self.WAIT]}]}):
+            with self.subTest(bad), self.assertRaises(goal.GoalError):
+                goal.worth(bad)
+
+
 class CliTests(Base):
     def test_whole_path_from_a_sentence(self):
         d = str(self.root / "g")
@@ -245,6 +266,12 @@ class CliTests(Base):
         self.assertIn("KEPT   smaller", cli("goal", "notes", d)[1])
         code, out, _ = cli("goal", "report", d, "--pairs", "8")
         self.assertEqual((code, json.loads(out)["broken_rules"]), (0, []))
+        day = self.root / "day.json"
+        day.write_text(json.dumps({"goals": [{"name": "answers", "weight": 5, "waits": [{**NextTests.WAIT, "climb": "."}]}]}))
+        code, out, err = cli("goal", "next", str(day))
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 of 2 tries kept", out)
+        self.assertIn("2 h a day", out)
 
     @unittest.skipUnless(sys.platform == "darwin", "counts a command without extra tools on macOS only")
     def test_counts_accepts_the_usual_separator(self):

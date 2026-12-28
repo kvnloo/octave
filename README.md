@@ -45,6 +45,7 @@ python3 -m octave goal check ./g    # noise, known-bad examples, room to win; ex
 python3 -m octave goal agree ./g    # lock it: any later change to a rule, bound, example or judge file stops the climb
 python3 -m octave goal run ./g      # unattended, until a stop rule fires
 python3 -m octave goal report ./g   # best against start, side by side, on inputs the climb never used
+python3 -m octave goal next waits.json   # what to climb next: every wait in a person's day, ranked by the time it costs them
 python3 -m octave counts -- sort big.txt   # exact work done by one command
 ```
 

@@ -326,6 +326,11 @@ the target repos.
 `parts` maps each part of the job to its time per occurrence, which names its timescale and the limit that rules
 there (instructions, memory, kernel, frame, press, wait), and to its share of the cost.
 
+**`next`** ranks what to climb at all. It reads a file of goals and the waits under them, and orders them by
+(now - could be) x times a day x how much the goal matters: Amdahl on a person's day instead of a program. Every
+number needs a `proof` of where it came from, and a wait without one is listed as unmeasured, never ranked. Keep that
+file outside this repo: it describes a person.
+
 **Counts steer, the clock confirms.** `counters` reads instructions, cycles, processor time, energy and peak memory from the kernel.
 Instructions repeat to well under 1% on a loaded machine where wall time moves 5-30%, but they do not see cache
 misses, bandwidth, parallelism or waiting. So a speed goal climbs on instructions and always carries a wall-time

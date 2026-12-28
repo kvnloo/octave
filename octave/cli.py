@@ -164,6 +164,11 @@ def cmd_goal(a) -> int:
         (root / "goal.json").write_text(json.dumps(g, indent=2) + "\n")
         print(goal.show(g))
         return 0
+    if a.step == "next":
+        for r in goal.worth(json.loads(root.read_text()), root.parent):
+            save = f"{goal._dur(r['saves_s_a_day'])} a day, {r['timescale']} scale" if r["worth"] else "not measured yet"
+            print(f"{save:<34} {r['goal']}: {r['what']}  [{r['climb']}]")
+        return 0
     if a.step == "check":
         r = goal.check(root, say=say)
         print(goal.show(json.loads((root / "goal.json").read_text()), r))
@@ -215,9 +220,10 @@ def parser() -> argparse.ArgumentParser:
     for step, text in (("new", "draft a rubric from one sentence"), ("check", "put the rubric on trial (exit 1: not trusted)"),
                        ("agree", "lock the rubric"), ("try", "judge one candidate (exit 1: not kept)"),
                        ("notes", "what a proposer should read"), ("run", "climb until a stop rule fires"),
-                       ("report", "best against start on unseen inputs")):
+                       ("report", "best against start on unseen inputs"),
+                       ("next", "rank everything a person waits for by the time it costs them")):
         g = steps.add_parser(step, help=text)
-        g.add_argument("dir")
+        g.add_argument("dir", **({"metavar": "waits.json"} if step == "next" else {}))
         if step == "new":
             g.add_argument("words", nargs="+", help='for example: "make this faster without making it look worse"')
         elif step == "try":

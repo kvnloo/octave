@@ -396,7 +396,7 @@ def show(goal: dict, checked: dict | None = None) -> str:
 
 
 def _dur(s: float) -> str:
-    for unit, k in (("s", 1), ("ms", 1e3), ("us", 1e6)):
+    for unit, k in (("h", 1 / 3600), ("min", 1 / 60), ("s", 1), ("ms", 1e3), ("us", 1e6)):
         if s * k >= 1:
             return f"{s * k:.3g} {unit}"
     return f"{s * 1e9:.3g} ns"
@@ -551,6 +551,47 @@ def run(root: str | Path, say: Callable[[str], None] = lambda s: None) -> str:
             if row["kept"]:
                 swept.clear()        # everything around the new best is worth one more look
             say(f"{len(rows) + 1}. {row['idea'] or '(no note)'}: {row['why']}")
+
+
+def _progress(root: Path) -> str:
+    if not (root / _NAME["goal"]).exists():
+        raise GoalError(f"{root} has no goal.json")
+    if not (root / _NAME["lock"]).exists():
+        ready = (root / _NAME["check"]).exists() and _read(root, "check")["ok"]
+        return "rubric passed its trial, waiting for your yes" if ready else "rubric not finished"
+    goal, _ = agreed(root)
+    rows = tries(root)
+    return f"{sum(r['kept'] for r in rows)} of {len(rows)} tries kept; {stop_reason(goal, rows) or 'still climbing'}"
+
+
+def worth(north: dict, root: str | Path = ".") -> list[dict]:
+    """What to climb next: Amdahl on a person's day instead of a program.
+
+    ``north`` is ``{"goals": [{"name", "weight", "waits": [{"what", "now_s", "could_be_s", "per_day", "proof",
+    "climb"?}]}]}``. A wait is worth (now - could be) x times a day x how much the goal matters. One without a
+    measurement is listed last as unmeasured: it is never ranked on a guess.
+    """
+    ok = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
+    rows = []
+    for g in north.get("goals") or []:
+        if not g.get("name") or not ok(g.get("weight")):
+            raise GoalError(f"goal {g.get('name')!r} needs a name and a weight above zero")
+        for w in g.get("waits", []):
+            if not w.get("what"):
+                raise GoalError(f"{g['name']}: every wait needs a 'what'")
+            at, saves = f"{g['name']} / {w['what']}", None
+            if w.get("now_s") is not None:
+                if not (ok(w["now_s"]) and ok(w.get("per_day")) and ok(w.get("could_be_s"))):
+                    raise GoalError(f"{at}: now_s, could_be_s and per_day must be numbers above zero")
+                if w["could_be_s"] >= w["now_s"] or not w.get("proof"):
+                    raise GoalError(f"{at}: could_be_s must be below now_s, and proof must say where the numbers come from")
+                saves = (w["now_s"] - w["could_be_s"]) * w["per_day"]
+            rows.append({"goal": g["name"], "what": w["what"], "timescale": timescale(w["now_s"])[0] if saves else None,
+                         "saves_s_a_day": saves, "worth": saves and saves * g["weight"],
+                         "climb": _progress(Path(root) / w["climb"]) if w.get("climb") else "no climb yet"})
+    if not rows:
+        raise GoalError("no waits listed: name at least one thing this person waits for")
+    return sorted(rows, key=lambda r: -(r["worth"] or 0))
 
 
 def report(root: str | Path, pairs: int = 12) -> dict:
