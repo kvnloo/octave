@@ -362,6 +362,9 @@ canvas) taught:
   14%: a layer that lands between two dots is drawn again. Unseen inputs do not help when they all share the mistake.
   List how real use varies (here: size of a step, finger or trackpad, how sharp the screen is) and let the seed draw
   each. A pretended sharp screen redrew at other moments than a real one, so the browser itself is started that way.
+- *Compare an input with the start on that same input.* `vs_start` is a fraction of the start's average. Once the seed drew
+  sharper screens, the untouched app needed 533 MB on one board and 719 MB on another, and broke its own +15% limit;
+  `check` said so. When inputs differ this much, let the judge run the start on the same input and report the ratio.
 - *Do not photograph a coin flip.* Now and then a whole row of text falls right between two dots. The untouched app, moved
   by 1/5000 of a dot, then differs from itself in exactly the dots a candidate was refused for. The proof is the start
   alone; the repair is to accept any drawing the start itself gives within a hair of that spot. Whatever lies further
@@ -377,7 +380,9 @@ canvas) taught:
 - *Ask the owner where "worse" begins.* Holding the board on whole dots while it slides keeps the win on every screen, but
   puts it up to half a dot from its exact spot. No measurement can say whether that is worse. It takes one question with
   two pictures side by side, before the trial, and the answer goes into the rule's `why`.
-- *A refused candidate is no reason to loosen a rule.* If the rule is wrong, show it on the start, restate it, add the
+- *A refused candidate is no reason to loosen a rule.* On very sharp screens the best version took 19% more memory, over
+  the limit. A trace showed its layer drawn again on 7 of 20 moves; the browser's source showed why (it compares a
+  fraction of a dot to the last bit). Fixed at the cause, it took 7% and moved with less work. But if the rule is wrong, show it on the start, restate it, add the
   cheats it must catch, and let the whole rubric earn its trial again from a fresh directory.
 - *Check that a known-bad example is bad.* One "cannot be dragged" example could still be dragged; only the trial
   showed it.
