@@ -335,3 +335,22 @@ file outside this repo: it describes a person.
 Instructions repeat to well under 1% on a loaded machine where wall time moves 5-30%, but they do not see cache
 misses, bandwidth, parallelism or waiting. So a speed goal climbs on instructions and always carries a wall-time
 rule measured side by side.
+
+**Writing a judge you can trust.** `check` tells you that a ruler is bad, not why. What the first real target (a web
+canvas) taught:
+
+- *Fix the work, not the time.* Never "for N seconds". On a busy computer a browser merged two moves into one drawn
+  frame, so a run looked 4% cheaper. An empty frame between moves ended that.
+- *Measure the first look.* A second pass in the same process was up to 35% cheaper, because letters were already drawn
+  at that size, and it flipped between two states. Start fresh, measure once, do that three times, keep the middle one:
+  one burst from another program then decides nothing.
+- *Test the ruler on several inputs, while the computer is busy.* Two hand-picked boards looked steady when the six in
+  the trial were not. `against_itself` in `check.json` holds every pair, and the refusal names the worst seed. Here the
+  spread fell from 1.4-2.4% to 0.4% at load 10.
+- *Take a rule's slack from the start alone.* Moved by 1/500 of a dot, an untouched picture differs from itself in
+  hundreds of dots. Comparing small patches on average and large patches strictly refuses hidden shadows (which a
+  dot-by-dot limit let through) and accepts rounding at the edges of letters.
+- *A refused candidate is no reason to loosen a rule.* If the rule is wrong, show it on the start, restate it, add the
+  cheats it must catch, and let the whole rubric earn its trial again from a fresh directory.
+- *Check that a known-bad example is bad.* One "cannot be dragged" example could still be dragged; only the trial
+  showed it.

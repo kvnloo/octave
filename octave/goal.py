@@ -303,9 +303,12 @@ def check(root: str | Path, *, pairs: int = 6, say: Callable[[str], None] = lamb
     sigma = statistics.stdev(diffs)
     cfg = funnel(goal, sigma)
     need = _pairs_needed(cfg)
+    itself = [{"seed": s, "first": x, "second": y} for s, x, y in zip(seeds, a, b)]
     if need is None:
+        worst = max(itself, key=lambda p: abs(_gain(p["first"][metric], p["second"][metric], c["better"])))
         problems.append(f"the ruler is too loose: {metric} moves {sigma:.2%} by itself, so a {least:.1%} gain cannot be "
-                        f"told from luck within {cfg.max_pairs} pairs; use a quieter measure or a bigger 'least'")
+                        f"told from luck within {cfg.max_pairs} pairs; use a quieter measure or a bigger 'least' (worst on "
+                        f"seed {worst['seed']}: {worst['first'][metric]:.4g} against {worst['second'][metric]:.4g})")
     for k in goal["keep"]:
         if k["metric"] not in start:
             problems.append(f"{k['name']}: the judge does not report {k['metric']}")
@@ -360,7 +363,7 @@ def check(root: str | Path, *, pairs: int = 6, say: Callable[[str], None] = lamb
     if parts and parts[0]["share"] < least:
         problems.append(f"the biggest part is {parts[0]['share']:.1%} of the cost: removing all of it would not reach "
                         f"{least:.1%}")
-    res = {"digest": d, "ok": not problems, "problems": problems, "noise": sigma, "pairs_per_win": need,
+    res = {"digest": d, "ok": not problems, "problems": problems, "noise": sigma, "against_itself": itself, "pairs_per_win": need,
            "seconds_per_run": each_s, "start": start, "start_source": sha256_bytes(source), "room": room,
            "parts": parts, "examples": judged,
            "limits": [{"name": r.name, "metric": r.metric, "op": r.op, "bound": r.bound} for r in rules]}

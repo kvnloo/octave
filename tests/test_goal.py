@@ -104,6 +104,8 @@ class TrialTests(Base):
         r = goal.check(self.root)
         self.assertFalse(r["ok"])
         self.assertIn("ruler is too loose", " | ".join(r["problems"]))
+        seeds = [p["seed"] for p in r["against_itself"]]
+        self.assertRegex(" | ".join(r["problems"]), "worst on seed (%s)" % "|".join(map(str, seeds)))
 
     def test_rule_that_misses_its_bad_example_is_refused(self):
         self.assertIn("'looks_the_same' did not catch", self.problems(examples=[
