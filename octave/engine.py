@@ -265,8 +265,15 @@ class OctaveEngine:
             self.sched.begin_cycle(self.tier_b_octave)
         paired_elapsed = self.sched.start_interval()
         champ_art = self.champion_artifact()
+        champ_metrics: list = []
         cand_metrics: list = []
         cand_ev: list = []
+
+        def run_champion(seed: int) -> float:
+            m = self.adapter.eval_tier_b(champ_art, seed)
+            v = m.require()
+            champ_metrics.append(m.metrics)
+            return v
 
         def run_candidate(seed: int) -> float:
             m = self.adapter.eval_tier_b(b.artifact, seed)
@@ -277,8 +284,9 @@ class OctaveEngine:
                 cand_ev.append(ev)
             return v
         try:
-            fr = self.funnel.certify(lambda s: self.adapter.eval_tier_b(champ_art, s).require(),
-                                     run_candidate, self.tuning_seeds)
+            fr = self.funnel.certify(run_champion, run_candidate, self.tuning_seeds,
+                                     test=sum(r["split"] == "tier_b" for r in self.ledger.rows()),
+                                     promotions=len(self.promoter.stack()) - 1)
         except EvaluationError as e:
             self._log(sha, base, self.tier_b_octave, "tier_b", REJECT, {"error": str(e)}, reason="eval failure")
             return self._finish(StepResult("tier_b", REJECT, candidate_sha256=sha, reason="eval failure (fail-closed)"))
@@ -286,6 +294,9 @@ class OctaveEngine:
         self.sched.charge(self.tier_b_octave, paired_s)
         if self.tier_b_octave != self.tier_s_octave:
             self.sched.observe(self.tier_b_octave, paired_s)
+        if self.reducer is None:  # both arms ran side by side: guards may bound a ratio, which drift cannot move
+            for c, m in zip(champ_metrics, cand_metrics):
+                m.update({f"{k}_vs_champion": m[k] / c[k] for k in tuple(m) if c.get(k)})
         d = fr.decision
         verdict, reasons = d.verdict, list(d.reasons)
         receipt = {"verdict": verdict, "candidate_sha256": sha, "baseline_sha256": base,
