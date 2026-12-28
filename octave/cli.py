@@ -1,4 +1,4 @@
-"""Command line: ``python3 -m octave init|check|run|status|rollback``.
+"""Command line: ``python3 -m octave init|check|run|status|rollback|counts|goal``.
 
 Exit codes: 0 success, 1 rejected / violation, 2 usage or configuration error.
 """
@@ -9,8 +9,10 @@ import json
 import sys
 from pathlib import Path
 
-from .adapter import CommandProposer, CommandTargetAdapter, InMemoryTargetAdapter, PerturbProposer
+from .adapter import (CommandProposer, CommandTargetAdapter, EvaluationError, InMemoryTargetAdapter,
+                      PerturbProposer)
 from .admission import AdmissionError
+from . import counters, goal
 from .archive import Axis, FunnelConfig
 from .cutlist import CutList, CutListError, default_cutlist
 from .engine import OctaveEngine
@@ -134,6 +136,56 @@ def cmd_rollback(a) -> int:
     return 0
 
 
+def cmd_counts(a) -> int:
+    command = a.command[a.command[:1] == ["--"]:]
+    if a.pid and command:
+        raise ConfigError("give --pid or a command, not both")
+    if a.pid:
+        rows = [counters.read_pid(p) for p in a.pid]
+        _out({k: sum(r[k] for r in rows) for k in rows[0]})
+        return 0
+    if not command:
+        raise ConfigError("counts needs --pid N or a command")
+    r = counters.count_command(command, stdout=sys.stderr)
+    _out(r)
+    return 0 if r["exit_code"] == 0 else 1
+
+
+def cmd_goal(a) -> int:
+    root = Path(a.dir)
+
+    def say(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+    if a.step == "new":
+        if (root / "goal.json").exists():
+            raise ConfigError(f"goal.json already exists in {root}; refusing to overwrite")
+        g = goal.draft(" ".join(a.words))
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "goal.json").write_text(json.dumps(g, indent=2) + "\n")
+        print(goal.show(g))
+        return 0
+    if a.step == "check":
+        r = goal.check(root, say=say)
+        print(goal.show(json.loads((root / "goal.json").read_text()), r))
+        return 0 if r["ok"] else 1
+    if a.step == "agree":
+        print(f"agreed: {goal.agree(root)}")
+        return 0
+    if a.step == "try":
+        row = goal.attempt(root, Path(a.file).read_bytes(), a.idea)
+        _out(row)
+        return 0 if row["kept"] else 1
+    if a.step == "notes":
+        g, chk = goal.agreed(root)
+        print(goal.notes(g, chk, goal.tries(root)), end="")
+        return 0
+    if a.step == "run":
+        print(f"stopped: {goal.run(root, say)}")
+        return 0
+    _out(goal.report(root, a.pairs))
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="octave", description="Multi-timescale AutoKernel optimization engine")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -154,6 +206,26 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("status", help="show champion, ledger and archive state")
     s.add_argument("dir")
     s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("counts", help="exact instructions, cycles, energy and peak memory of a command or process")
+    s.add_argument("--pid", type=int, action="append", help="count a running process instead (macOS, repeatable: summed)")
+    s.add_argument("command", nargs=argparse.REMAINDER, help="command to run and count")
+    s.set_defaults(fn=cmd_counts)
+    s = sub.add_parser("goal", help="plain-English goal -> rubric you agree once -> a climb that runs by itself")
+    steps = s.add_subparsers(dest="step", required=True)
+    for step, text in (("new", "draft a rubric from one sentence"), ("check", "put the rubric on trial (exit 1: not trusted)"),
+                       ("agree", "lock the rubric"), ("try", "judge one candidate (exit 1: not kept)"),
+                       ("notes", "what a proposer should read"), ("run", "climb until a stop rule fires"),
+                       ("report", "best against start on unseen inputs")):
+        g = steps.add_parser(step, help=text)
+        g.add_argument("dir")
+        if step == "new":
+            g.add_argument("words", nargs="+", help='for example: "make this faster without making it look worse"')
+        elif step == "try":
+            g.add_argument("file")
+            g.add_argument("--idea", default="", help="one line: what this changes and why it should help")
+        elif step == "report":
+            g.add_argument("--pairs", type=int, default=12)
+        g.set_defaults(fn=cmd_goal)
     s = sub.add_parser("rollback", help="atomically revert to the previous champion")
     s.add_argument("dir")
     s.set_defaults(fn=cmd_rollback)
@@ -164,7 +236,8 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     try:
         return a.fn(a)
-    except (ConfigError, CutListError, AdmissionError, OSError, ValueError) as e:
+    except (ConfigError, CutListError, AdmissionError, counters.CounterError, goal.GoalError, EvaluationError, OSError,
+            ValueError) as e:
         print(f"octave: error: {e}", file=sys.stderr)
         return 2
 

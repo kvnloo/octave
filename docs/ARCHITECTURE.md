@@ -117,7 +117,14 @@ always higher-is-better; the funnel converts a lower-is-better metric by negatio
 
 `Funnel` is Tier-S then Tier-B. Tier-S is a cheap deterministic screen (`screen_gain` margin). Tier-B runs
 the interleaved holdout on seeds from `holdout_seeds(master, n, exclude=tuning_seeds)`: hash-derived,
-deterministic, and provably disjoint from the seeds used while tuning.
+deterministic, and provably disjoint from the seeds used while tuning. Every Tier-B test gets its own seeds
+(`test=`, the engine passes the number of tier_b ledger rows): with one fixed set, a proposer that keeps
+building on near misses learns the luck of that set and "confirms" gains that do not exist.
+
+`FunnelConfig(rule="fixed")` runs `n_blocks` blocks and calls `decide`. `rule="sequential"` runs one fresh pair at
+a time until `decide_sequential` has an answer. It may look after every pair without inflating false KEEPs, and
+all candidates of a campaign share one error budget (`alpha * (promotions + 1) / budget`, e-LOND). It refuses to
+start a test once `budget` tests are spent.
 
 ## 6. Adapters (`adapter.py`)
 
@@ -152,6 +159,8 @@ A single scalar cannot protect side constraints, so a candidate may also be judg
 constraints. A `ConstraintSpec` is `metric op bound` on a split (`tier_s` or `tier_b`), aggregated
 by `worst` or `mean`, with an optional tolerance. Adapters report side metrics in
 `Measurement.metrics` (command adapters: a numeric `metrics` object in the JSON line).
+On Tier-B the engine adds `<metric>_vs_champion`, the ratio to the champion's run on the same seed, so a noisy
+clock can be bounded without a fixed number that machine load would break.
 
 * **Fail closed.** A missing, NaN, infinite, boolean or non-numeric observation fails the guard.
   An empty spec set passes; a declared guard never passes without evidence.
@@ -295,3 +304,29 @@ Four additive modules extend octave from local parameter hill-climbing into a ce
 
 No distributed scheduler, no GPU or fleet management, no model training, no network access. Those belong to
 the target repos.
+
+## 13. Goals (`goal.py`, `counters.py`)
+
+`octave goal` puts a rubric in front of the engine so that a person decides once, in plain words.
+
+1. **`new`** maps a sentence to `goal.json` with a fixed word table, no model: what to climb, what must not get
+   worse, at most five questions. What it cannot measure stays `null` and becomes a question, never a guess.
+2. **`check`** puts the rubric on trial and writes `check.json`. It refuses when: the start against itself moves so
+   much that a gain of `climb.least` could not be proven within `max_pairs`; a rule does not catch the known-bad
+   example that names it in `fails`; a known-good example is refused; undoing a known slowdown does not measure as
+   a win; or the room left (`limit.value`, or the share of the biggest entry in `parts`) is below `climb.least`.
+3. **`agree`** writes one hash over the goal, the start, every example, every `judge_files` entry and the measured
+   bounds. `vs_start` limits were frozen to numbers by `check`, so many small losses cannot add up.
+4. **`run`** (or `try`, one candidate at a time) re-verifies that hash before every candidate. `knobs` are swept
+   exhaustively, one change at a time; otherwise `commands.propose` is called with `{champion} {notes} {out}
+   {idea}`. It stops on: tries, hours, `dry` tries without a win, two breakdowns in a row, or a finished sweep.
+5. **`report`** compares best and start on seeds neither `check` nor `run` used, and re-tests every rule. It is the
+   only number to quote; gains of single steps are never multiplied together.
+
+`parts` maps each part of the job to its time per occurrence, which names its timescale and the limit that rules
+there (instructions, memory, kernel, frame, press, wait), and to its share of the cost.
+
+**Counts steer, the clock confirms.** `counters` reads instructions, cycles, energy and peak memory from the kernel.
+Instructions repeat to well under 1% on a loaded machine where wall time moves 5-30%, but they do not see cache
+misses, bandwidth, parallelism or waiting. So a speed goal climbs on instructions and always carries a wall-time
+rule measured side by side.
