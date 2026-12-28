@@ -323,6 +323,9 @@ the target repos.
 5. **`report`** compares best and start on seeds neither `check` nor `run` used, and re-tests every rule. It is the
    only number to quote; gains of single steps are never multiplied together.
 
+The seeds of `run` and `report` come from the trial's own hash. A rubric is often repaired and tried again, and inputs
+that found the hole, or already judged an earlier version of the same candidate, are no longer unseen.
+
 `parts` maps each part of the job to its time per occurrence, which names its timescale and the limit that rules
 there (instructions, memory, kernel, frame, press, wait), and to its share of the cost.
 
@@ -354,6 +357,10 @@ canvas) taught:
   and that version is one of its known-bad examples.
 - *Count the way in.* Reading the "opening" cost before the data arrives lets a candidate do its work while people wait
   for the data. Read it when the thing is ready to use.
+- *Do not photograph a coin flip.* At exactly 33% size, rows of text fell right between two dots, and the untouched app
+  drew them one dot up or down depending on where the board was. The proof is the start alone, moved by whole dots; the
+  repair is an uneven size, which is also what a pinch leaves behind. The same picture then found a real twitch at 30%
+  on 1 board in 13, so the change was narrowed, not the rule.
 - *Cover the middle.* This rubric looked at the board far out and close up. A change that won 20 of 20 boards by 22% in
   total still made moving slower at half size on some of them. Vary the input between the two ends too.
 - *Take a rule's slack from the start alone.* Moved by 1/500 of a dot, an untouched picture differs from itself in

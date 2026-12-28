@@ -16,6 +16,7 @@ import math
 import re
 import statistics
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -429,12 +430,21 @@ def agreed(root: Path) -> tuple[dict, dict]:
 
 
 # -------------------------------------------------------------------- climb
+def _deal(chk: dict, use: str) -> int:
+    """Master seed for ``use`` ("climb" or "report"), new with every trial.
+
+    A rubric is often repaired and tried again. Inputs that found the hole, or judged an earlier version of the same
+    candidate, are no longer unseen, so the next trial may not deal them out again.
+    """
+    return int(sha256_text(f"{use}:{canon_json(chk)}")[:12], 16)
+
+
 def _engine(goal: dict, chk: dict, root: Path) -> OctaveEngine:
     cut = introspection_rules()
     if (root / "cutlist.json").exists():
         cut = cut.extend(CutList.load(root / "cutlist.json"))
-    eng = OctaveEngine(target(goal, root), root / "climb", cutlist=cut, funnel=funnel(goal, chk["noise"]),
-                       constraints=limits(goal, chk["start"]))
+    eng = OctaveEngine(target(goal, root), root / "climb", cutlist=cut, constraints=limits(goal, chk["start"]),
+                       funnel=replace(funnel(goal, chk["noise"]), master_seed=_deal(chk, "climb")))
     if not eng.started:
         eng.start((root / goal["start"]).read_bytes())
     return eng
@@ -601,7 +611,7 @@ def report(root: str | Path, pairs: int = 12) -> dict:
     """The only number to quote: best against start, side by side, on inputs the climb never used."""
     root = Path(root)
     goal, chk = agreed(root)
-    c, rows, seeds = goal["climb"], tries(root), holdout_seeds(2, pairs)
+    c, rows, seeds = goal["climb"], tries(root), holdout_seeds(_deal(chk, "report"), pairs)
     with _engine(goal, chk, root) as eng:
         t = eng.adapter
         start = _built(t, (root / goal["start"]).read_bytes(), "the start")

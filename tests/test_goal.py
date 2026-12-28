@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -193,6 +194,34 @@ class ClimbTests(Base):
         (self.root / "check.json").write_text(json.dumps(c))
         with self.assertRaisesRegex(GoalError, "changed"):
             goal.attempt(self.root, b'{"size": 5}')
+
+    def test_a_repaired_rubric_never_meets_the_same_unseen_inputs(self):
+        asked = self.root / "seeds.txt"
+
+        def unseen(step):
+            asked.write_text("")
+            step()
+            return set(asked.read_text().split()) - {"0"}       # 0 is the tuning input of the cheap screen
+
+        def climb_and_report():
+            goal.agree(self.root)
+            return (unseen(lambda: self.assertTrue(goal.attempt(self.root, b'{"size": 4}', "smaller table")["kept"])),
+                    unseen(lambda: goal.report(self.root)))
+
+        g = self.make()
+        log = f"open({str(asked)!r}, 'a').write(sys.argv[2] + '\\n')\n"
+        (self.root / "judge.py").write_text(JUDGE.replace("NOISE", "0.001") + log)
+        goal.check(self.root)
+        seen, reported = climb_and_report()
+        self.assertTrue(seen and reported)
+        self.assertFalse(seen & reported)
+        for name in ("tries.jsonl", "agreed.json"):
+            (self.root / name).unlink()
+        shutil.rmtree(self.root / "climb")
+        self.save({**g, "stop": {**g["stop"], "dry": g["stop"]["dry"] + 1}})
+        goal.check(self.root)
+        again = climb_and_report()
+        self.assertFalse((seen | reported) & (again[0] | again[1]))
 
     def test_agreeing_needs_the_checked_version(self):
         g = self.make()
