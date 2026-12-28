@@ -326,7 +326,7 @@ the target repos.
 `parts` maps each part of the job to its time per occurrence, which names its timescale and the limit that rules
 there (instructions, memory, kernel, frame, press, wait), and to its share of the cost.
 
-**Counts steer, the clock confirms.** `counters` reads instructions, cycles, energy and peak memory from the kernel.
+**Counts steer, the clock confirms.** `counters` reads instructions, cycles, processor time, energy and peak memory from the kernel.
 Instructions repeat to well under 1% on a loaded machine where wall time moves 5-30%, but they do not see cache
 misses, bandwidth, parallelism or waiting. So a speed goal climbs on instructions and always carries a wall-time
 rule measured side by side.

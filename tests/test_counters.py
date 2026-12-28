@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import time
 import unittest
 
 from octave.counters import CounterError, count_command, delta, parse_perf, read_pid
@@ -39,6 +40,12 @@ class MacTests(unittest.TestCase):
         sum(range(100_000))
         self.assertGreater(delta(before, read_pid(os.getpid()))["instructions"], 0)
         self.assertEqual(count_command([sys.executable, "-c", "raise SystemExit(3)"])["exit_code"], 3)
+
+    def test_cpu_time_is_in_nanoseconds(self):
+        before, start = read_pid(os.getpid()), time.process_time_ns()
+        sum(range(8_000_000))
+        spent = time.process_time_ns() - start
+        self.assertAlmostEqual(delta(before, read_pid(os.getpid()))["cpu_ns"] / spent, 1.0, delta=0.1)
 
     def test_refusals(self):
         p = subprocess.Popen([sys.executable, "-c", ""])

@@ -1,4 +1,4 @@
-"""Exact work counts for a process, read from the kernel: instructions, cycles, energy, peak memory.
+"""Exact work counts for a process, read from the kernel: instructions, cycles, CPU time, energy, peak memory.
 
 Wall time on a busy machine moves by 5-30% between identical runs. Instructions retired move by well under 1%,
 so a climb steered by counts can keep small real wins that a clock would reject as noise. Fewer instructions is
@@ -30,7 +30,7 @@ _V6 = ("user_time system_time pkg_idle_wkups interrupt_wkups pageins wired_size 
        "lifetime_max_neural_footprint interval_max_neural_footprint").split()
 _REQUIRED = ("instructions", "cycles")
 #: counts that only grow while a process lives, so ``after - before`` is the work done in between
-CUMULATIVE = ("instructions", "cycles", "energy_nj", "disk_read_bytes", "disk_written_bytes")
+CUMULATIVE = ("instructions", "cycles", "energy_nj", "cpu_ns", "disk_read_bytes", "disk_written_bytes")
 
 
 class CounterError(RuntimeError):
@@ -54,10 +54,12 @@ def read_pid(pid: int) -> dict[str, int]:
     if sys.platform != "darwin":
         raise CounterError("reading a live process needs macOS; on Linux count a whole command instead")
     lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-    r = _RusageV6()
+    r, tick = _RusageV6(), (ctypes.c_uint32 * 2)()
+    ctypes.CDLL(None).mach_timebase_info(tick)  # the kernel keeps CPU time in clock ticks, not nanoseconds
     if lib.proc_pid_rusage(int(pid), 6, ctypes.byref(r)):
         raise CounterError(f"pid {pid}: {os.strerror(ctypes.get_errno())}")
     return _checked({"instructions": r.instructions, "cycles": r.cycles, "energy_nj": r.energy_nj,
+                     "cpu_ns": (r.user_time + r.system_time) * tick[0] // tick[1],
                      "peak_bytes": r.lifetime_max_phys_footprint, "disk_read_bytes": r.diskio_bytesread,
                      "disk_written_bytes": r.diskio_byteswritten}, f"pid {pid}")
 
