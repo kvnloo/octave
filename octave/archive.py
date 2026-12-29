@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .evidence import Decision, INCONCLUSIVE, decide, interleaved_run, paired_diffs
+from .evidence import Decision, INCONCLUSIVE, decide, decide_sequential, interleaved_run, paired_diffs
 
 
 # ------------------------------------------------------------------- archive
@@ -148,13 +148,18 @@ class MapElitesArchive:
 
 
 # -------------------------------------------------------------------- seeds
-def holdout_seeds(master: int, n: int, exclude: Sequence[int] = ()) -> list[int]:
-    """Hash-locked Tier-B seeds, guaranteed disjoint from every ``exclude`` (tuning) seed."""
+def holdout_seeds(master: int, n: int, exclude: Sequence[int] = (), test: int = 0) -> list[int]:
+    """Hash-locked Tier-B seeds, guaranteed disjoint from every ``exclude`` (tuning) seed.
+
+    ``test`` is the index of the Tier-B test in its campaign. Every test gets its own seeds: a proposer that keeps
+    building on near misses would otherwise learn the luck of one fixed set and "confirm" gains that do not exist.
+    """
     out: list[int] = []
     bad = set(exclude)
+    key = f"holdout:{master}:{test}" if test else f"holdout:{master}"
     i = 0
     while len(out) < n:
-        h = hashlib.sha256(f"holdout:{master}:{i}".encode()).digest()
+        h = hashlib.sha256(f"{key}:{i}".encode()).digest()
         s = int.from_bytes(h[:6], "big")
         i += 1
         if s not in bad and s not in out:
@@ -173,6 +178,11 @@ class FunnelConfig:
     screen_gain: float = 0.0            # Tier-S must beat the champion by this fraction
     master_seed: int = 0
     n_boot: int = 2000
+    rule: str = "fixed"                 # "fixed": n_blocks pairs | "sequential": run pairs until the evidence is in
+    target_effect: float = 0.0          # sequential: the smallest gain worth having (> min_effect)
+    sigma: float = 0.0                  # sequential: spread of the A/A paired differences
+    max_pairs: int = 60                 # sequential: give up (INCONCLUSIVE) after this many pairs
+    budget: int = 100                   # sequential: Tier-B tests that share the campaign's error budget ``alpha``
 
 
 @dataclass
@@ -200,15 +210,44 @@ def tier_s_passes(champion: float, candidate: float, lower_is_better: bool, gain
 
 
 def run_tier_b(run_champion: Callable[[int], float], run_candidate: Callable[[int], float],
-               lower_is_better: bool, cfg: FunnelConfig, exclude_seeds: Sequence[int] = ()) -> FunnelResult:
-    """Strict holdout certification: interleaved paired runs on seed-disjoint holdout seeds."""
-    seeds = holdout_seeds(cfg.master_seed, cfg.n_blocks, exclude_seeds)
+               lower_is_better: bool, cfg: FunnelConfig, exclude_seeds: Sequence[int] = (), *,
+               test: int = 0, promotions: int = 0) -> FunnelResult:
+    """Strict holdout certification: interleaved paired runs on seed-disjoint holdout seeds, fresh per ``test``."""
+    if cfg.rule == "sequential":
+        return _run_sequential(run_champion, run_candidate, lower_is_better, cfg, exclude_seeds, test, promotions)
+    if cfg.rule != "fixed":
+        raise ValueError(f"unknown Tier-B rule {cfg.rule!r}")
+    seeds = holdout_seeds(cfg.master_seed, cfg.n_blocks, exclude_seeds, test)
     obs = interleaved_run(run_champion, run_candidate, seeds, cfg.scheme)
     diffs = paired_diffs(obs, lower_is_better, relative=cfg.relative)
     dec = decide(diffs, alpha=cfg.alpha, min_effect=cfg.min_effect, n_boot=cfg.n_boot, seed=cfg.master_seed)
     cand_vals = [o.value for o in obs if o.arm == "B"]
     mean = sum(cand_vals) / len(cand_vals)
     return FunnelResult("tier_b", True, "", dec, -mean if lower_is_better else mean, seeds)
+
+
+def _run_sequential(run_champion, run_candidate, lower_is_better, cfg, exclude_seeds, test, promotions) -> FunnelResult:
+    if test >= cfg.budget:
+        raise ValueError(f"the error budget of {cfg.budget} Tier-B tests is spent; start a new campaign")
+    seeds = holdout_seeds(cfg.master_seed, cfg.max_pairs, exclude_seeds, test)
+    values: list[float] = []
+
+    def gain() -> float:
+        s = seeds[len(values)]
+        if s & 1:                       # the seed decides the order, so drift does not favour either side
+            a, b = run_champion(s), run_candidate(s)
+        else:
+            b, a = run_candidate(s), run_champion(s)
+        values.append(b)
+        d = a - b if lower_is_better else b - a
+        if not cfg.relative:
+            return d
+        return d / abs(a) if a else float("nan")
+    dec = decide_sequential(gain, alpha=cfg.alpha * (promotions + 1) / cfg.budget, min_effect=cfg.min_effect,
+                            target_effect=cfg.target_effect, sigma=cfg.sigma, max_pairs=cfg.max_pairs,
+                            n_boot=cfg.n_boot, seed=cfg.master_seed)
+    mean = sum(values) / len(values)
+    return FunnelResult("tier_b", True, "", dec, -mean if lower_is_better else mean, seeds[:len(values)])
 
 
 class Funnel:
@@ -222,5 +261,6 @@ class Funnel:
         return tier_s_passes(champion, candidate, self.lower_is_better, self.cfg.screen_gain)
 
     def certify(self, run_champion: Callable[[int], float], run_candidate: Callable[[int], float],
-                exclude_seeds: Sequence[int] = ()) -> FunnelResult:
-        return run_tier_b(run_champion, run_candidate, self.lower_is_better, self.cfg, exclude_seeds)
+                exclude_seeds: Sequence[int] = (), *, test: int = 0, promotions: int = 0) -> FunnelResult:
+        return run_tier_b(run_champion, run_candidate, self.lower_is_better, self.cfg, exclude_seeds,
+                          test=test, promotions=promotions)

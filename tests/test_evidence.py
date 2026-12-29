@@ -5,11 +5,35 @@ import unittest
 from pathlib import Path
 
 from octave.evidence import (INCONCLUSIVE, KEEP, REJECT, DecisionTSV, EvidenceLedger, LedgerConflict, abba_schedule,
-                             decide, interleaved_run, paired_bootstrap_ci, paired_diffs, permutation_pvalue,
+                             decide, decide_sequential, interleaved_run, paired_bootstrap_ci, paired_diffs, permutation_pvalue,
                              sign_test_pvalue)
 
 H = "a" * 64
 H2 = "b" * 64
+
+
+class SequentialTests(unittest.TestCase):
+    KW = dict(alpha=0.01, min_effect=0.01, target_effect=0.02, sigma=0.01, n_boot=50)
+
+    def verdicts(self, mean, trials, seed):
+        rng = random.Random(seed)
+        return [decide_sequential(lambda: rng.gauss(mean, 0.01), **self.KW).verdict for _ in range(trials)]
+
+    def test_false_keeps_stay_under_alpha_and_real_gains_are_kept(self):
+        self.assertLessEqual(self.verdicts(0.01, 400, 1).count(KEEP), 8)   # exactly at the bar: 1% allowed, 2% ceiling
+        self.assertEqual(self.verdicts(0.0, 300, 2).count(KEEP), 0)
+        self.assertGreater(self.verdicts(0.03, 100, 3).count(KEEP), 95)
+
+    def test_unclear_and_broken_evidence_is_never_kept(self):
+        flip = iter(range(10 ** 6))
+        d = decide_sequential(lambda: 0.05 if next(flip) % 2 else -0.05, **self.KW, max_pairs=10)
+        self.assertEqual((d.verdict, d.n), (INCONCLUSIVE, 10))
+        self.assertEqual(decide_sequential(lambda: float("inf"), **self.KW).verdict, REJECT)
+
+    def test_bad_settings_are_refused(self):
+        for bad in ({"alpha": 0}, {"target_effect": 0.01}, {"sigma": -1}, {"sigma": float("nan")}, {"max_pairs": 0}):
+            with self.assertRaises(ValueError):
+                decide_sequential(lambda: 1.0, **{**self.KW, **bad})
 
 
 class InterleavingTests(unittest.TestCase):

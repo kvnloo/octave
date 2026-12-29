@@ -168,6 +168,60 @@ def decide(diffs: Sequence[float], *, alpha: float = 0.05, min_pairs: int = 8,
     return Decision(v, n, mean, lo, hi, p, wins, losses, n - wins - losses, tuple(reasons))
 
 
+def _log_e(s: float, v: float, rho: float) -> float:
+    """Log e-value against "the paired gain is symmetric around a value <= 0"; ``s`` = sum x, ``v`` = sum x^2.
+
+    ``exp(lx - (lx)^2 / 2)`` has mean <= 1 for such x because ``cosh(a) <= exp(a^2 / 2)``. This is its average over
+    a half-normal prior on ``l`` with precision ``rho``, so it may be checked after every pair.
+    """
+    z = s / math.sqrt(rho + v)
+    phi = 0.5 * math.erfc(-z / math.sqrt(2))
+    if phi <= 0.0:
+        return -math.inf
+    return math.log(2) + 0.5 * math.log(rho / (rho + v)) + z * z / 2 + math.log(phi)
+
+
+def decide_sequential(next_gain: Callable[[], float], *, alpha: float, min_effect: float, target_effect: float,
+                      sigma: float, beta: float = 0.05, max_pairs: int = 60, n_boot: int = 2000,
+                      seed: int = 0) -> Decision:
+    """KEEP / REJECT as soon as the paired evidence allows, INCONCLUSIVE at ``max_pairs``.
+
+    ``next_gain()`` runs ONE fresh pair (candidate and live champion) and returns its gain, positive = better.
+    KEEP rejects "gain <= min_effect" at level ``alpha``; REJECT rejects "gain >= target_effect" at ``beta``.
+    Looking after every pair is allowed, unlike with a bootstrap interval. Give each candidate a share of the
+    campaign's error budget as ``alpha`` (e-LOND: ``total * (promotions + 1) / budget``). ``sigma`` is the A/A
+    spread; it tunes speed, not validity. A rare large stall breaks symmetry, so pair this with a tail guard.
+    """
+    alpha, beta = _check_alpha(alpha), _check_alpha(beta)
+    if not all(map(math.isfinite, (min_effect, target_effect, sigma))) or target_effect <= min_effect or sigma < 0:
+        raise ValueError("need finite min_effect < target_effect and sigma >= 0")
+    _check_count(max_pairs, "max_pairs")
+    rho = 4 * max(sigma, (target_effect - min_effect) / 10) ** 2
+    diffs: list[float] = []
+    up = vu = dn = vd = 0.0
+    verdict, reason = INCONCLUSIVE, f"no clear answer after {max_pairs} pairs"
+    while len(diffs) < max_pairs:
+        d = next_gain()
+        diffs.append(d)
+        if not math.isfinite(d):
+            nan = float("nan")
+            return Decision(REJECT, len(diffs), nan, nan, nan, 1.0, 0, 0, 0, ("non-finite paired gain",))
+        a, b = d - min_effect, target_effect - d
+        up, vu, dn, vd = up + a, vu + a * a, dn + b, vd + b * b
+        if _log_e(up, vu, rho) >= -math.log(alpha):
+            verdict, reason = KEEP, ""
+            break
+        if _log_e(dn, vd, rho) >= -math.log(beta):
+            verdict, reason = REJECT, f"gain is below the {target_effect:.6g} worth having"
+            break
+    n = len(diffs)
+    lo, hi = paired_bootstrap_ci(diffs, n_boot=n_boot, seed=seed)
+    wins, losses = sum(d > 0 for d in diffs), sum(d < 0 for d in diffs)
+    p = min(1.0, math.exp(-_log_e(up, vu, rho)))
+    return Decision(verdict, n, sum(diffs) / n, lo, hi, p, wins, losses, n - wins - losses,
+                    (reason,) if reason else ())
+
+
 # ------------------------------------------------------- clustered paired statistics
 # Items drawn from the same source group are correlated. Resampling them as if independent understates the
 # variance and overstates confidence, so decisions here are made on one value per cluster (equal weight).

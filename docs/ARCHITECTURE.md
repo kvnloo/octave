@@ -117,7 +117,14 @@ always higher-is-better; the funnel converts a lower-is-better metric by negatio
 
 `Funnel` is Tier-S then Tier-B. Tier-S is a cheap deterministic screen (`screen_gain` margin). Tier-B runs
 the interleaved holdout on seeds from `holdout_seeds(master, n, exclude=tuning_seeds)`: hash-derived,
-deterministic, and provably disjoint from the seeds used while tuning.
+deterministic, and provably disjoint from the seeds used while tuning. Every Tier-B test gets its own seeds
+(`test=`, the engine passes the number of tier_b ledger rows): with one fixed set, a proposer that keeps
+building on near misses learns the luck of that set and "confirms" gains that do not exist.
+
+`FunnelConfig(rule="fixed")` runs `n_blocks` blocks and calls `decide`. `rule="sequential"` runs one fresh pair at
+a time until `decide_sequential` has an answer. It may look after every pair without inflating false KEEPs, and
+all candidates of a campaign share one error budget (`alpha * (promotions + 1) / budget`, e-LOND). It refuses to
+start a test once `budget` tests are spent.
 
 ## 6. Adapters (`adapter.py`)
 
@@ -152,6 +159,8 @@ A single scalar cannot protect side constraints, so a candidate may also be judg
 constraints. A `ConstraintSpec` is `metric op bound` on a split (`tier_s` or `tier_b`), aggregated
 by `worst` or `mean`, with an optional tolerance. Adapters report side metrics in
 `Measurement.metrics` (command adapters: a numeric `metrics` object in the JSON line).
+On Tier-B the engine adds `<metric>_vs_champion`, the ratio to the champion's run on the same seed, so a noisy
+clock can be bounded without a fixed number that machine load would break.
 
 * **Fail closed.** A missing, NaN, infinite, boolean or non-numeric observation fails the guard.
   An empty spec set passes; a declared guard never passes without evidence.
@@ -295,3 +304,85 @@ Four additive modules extend octave from local parameter hill-climbing into a ce
 
 No distributed scheduler, no GPU or fleet management, no model training, no network access. Those belong to
 the target repos.
+
+## 13. Goals (`goal.py`, `counters.py`)
+
+`octave goal` puts a rubric in front of the engine so that a person decides once, in plain words.
+
+1. **`new`** maps a sentence to `goal.json` with a fixed word table, no model: what to climb, what must not get
+   worse, at most five questions. What it cannot measure stays `null` and becomes a question, never a guess.
+2. **`check`** puts the rubric on trial and writes `check.json`. It refuses when: the start against itself moves so
+   much that a gain of `climb.least` could not be proven within `max_pairs`; a rule does not catch the known-bad
+   example that names it in `fails`; a known-good example is refused; undoing a known slowdown does not measure as
+   a win; or the room left (`limit.value`, or the share of the biggest entry in `parts`) is below `climb.least`.
+3. **`agree`** writes one hash over the goal, the start, every example, every `judge_files` entry and the measured
+   bounds. `vs_start` limits were frozen to numbers by `check`, so many small losses cannot add up.
+4. **`run`** (or `try`, one candidate at a time) re-verifies that hash before every candidate. `knobs` are swept
+   exhaustively, one change at a time; otherwise `commands.propose` is called with `{champion} {notes} {out}
+   {idea}`. It stops on: tries, hours, `dry` tries without a win, two breakdowns in a row, or a finished sweep.
+5. **`report`** compares best and start on seeds neither `check` nor `run` used, and re-tests every rule. It is the
+   only number to quote; gains of single steps are never multiplied together.
+
+The seeds of `run` and `report` come from the trial's own hash. A rubric is often repaired and tried again, and inputs
+that found the hole, or already judged an earlier version of the same candidate, are no longer unseen.
+
+`parts` maps each part of the job to its time per occurrence, which names its timescale and the limit that rules
+there (instructions, memory, kernel, frame, press, wait), and to its share of the cost.
+
+**`next`** ranks what to climb at all. It reads a file of goals and the waits under them, and orders them by
+(now - could be) x times a day x how much the goal matters: Amdahl on a person's day instead of a program. Every
+number needs a `proof` of where it came from, and a wait without one is listed as unmeasured, never ranked. Keep that
+file outside this repo: it describes a person.
+
+**Counts steer, the clock confirms.** `counters` reads instructions, cycles, processor time, energy and peak memory from the kernel.
+Instructions repeat to well under 1% on a loaded machine where wall time moves 5-30%, but they do not see cache
+misses, bandwidth, parallelism or waiting. So a speed goal climbs on instructions and always carries a wall-time
+rule measured side by side.
+
+**Writing a judge you can trust.** `check` tells you that a ruler is bad, not why. What the first real target (a web
+canvas) taught:
+
+- *Fix the work, not the time.* Never "for N seconds". On a busy computer a browser merged two moves into one drawn
+  frame, so a run looked 4% cheaper. An empty frame between moves ended that.
+- *Then let noise point one way.* Once nothing can be skipped, other programs can only add work. Look again until the two
+  cheapest looks agree within 1%, and keep the lower. Before the first step this would pick exactly the runs that
+  skipped work, so the order matters.
+- *Measure the first look.* A second pass in the same process was up to 35% cheaper, because letters were already drawn
+  at that size, and it flipped between two states. Start a fresh process for every look.
+- *Test the ruler on several inputs, while the computer is busy.* Two hand-picked boards looked steady when the six in
+  the trial were not. `against_itself` in `check.json` holds every pair, and the refusal names the worst seed. Here the
+  spread fell from 1.4-2.4% to 0.2%.
+- *Ask someone else to cheat.* A reviewer who had not built the judge found that drawing only every second move would
+  pass: 43% less work, every picture identical. The judge now checks that each move is on screen in the very next frame,
+  and that version is one of its known-bad examples.
+- *Count the way in.* Reading the "opening" cost before the data arrives lets a candidate do its work while people wait
+  for the data. Read it when the thing is ready to use.
+- *Send what people really send.* The judge scrolled in even steps only, so the board always came to rest on a whole dot.
+  A change won 45% on twelve unseen boards. Real trackpads send odd steps too, and with those the same change won 1% to
+  14%: a layer that lands between two dots is drawn again. Unseen inputs do not help when they all share the mistake.
+  List how real use varies (here: size of a step, finger or trackpad, how sharp the screen is) and let the seed draw
+  each. A pretended sharp screen redrew at other moments than a real one, so the browser itself is started that way.
+- *Compare an input with the start on that same input.* `vs_start` is a fraction of the start's average. Once the seed drew
+  sharper screens, the untouched app needed 533 MB on one board and 719 MB on another, and broke its own +15% limit;
+  `check` said so. When inputs differ this much, let the judge run the start on the same input and report the ratio.
+- *Do not photograph a coin flip.* Now and then a whole row of text falls right between two dots. The untouched app, moved
+  by 1/5000 of a dot, then differs from itself in exactly the dots a candidate was refused for. The proof is the start
+  alone; the repair is to accept any drawing the start itself gives within a hair of that spot. Whatever lies further
+  off still counts, and a version with its cards one dot aside is the example that proves it.
+- *The cheapest look needs a witness.* Keeping the lowest of several looks assumes other programs can only add work. One
+  look in a trial came out 5% too cheap and moved the ruler from 0.2% to 1.9%. A look now counts only when another one
+  repeats it. `check` caught this by refusing to lock.
+- *Cover the middle.* This rubric looked at the board far out and close up. A change that won 20 of 20 boards by 22% in
+  total still made moving slower at half size on some of them. Vary the input between the two ends too.
+- *Take a rule's slack from the start alone.* Moved by 1/500 of a dot, an untouched picture differs from itself in
+  hundreds of dots. Comparing small patches on average and large patches strictly refuses hidden shadows (which a
+  dot-by-dot limit let through) and accepts rounding at the edges of letters.
+- *Ask the owner where "worse" begins.* Holding the board on whole dots while it slides keeps the win on every screen, but
+  puts it up to half a dot from its exact spot. No measurement can say whether that is worse. It takes one question with
+  two pictures side by side, before the trial, and the answer goes into the rule's `why`.
+- *A refused candidate is no reason to loosen a rule.* On very sharp screens the best version took 19% more memory, over
+  the limit. A trace showed its layer drawn again on 7 of 20 moves; the browser's source showed why (it compares a
+  fraction of a dot to the last bit). Fixed at the cause, it took 7% and moved with less work. But if the rule is wrong, show it on the start, restate it, add the
+  cheats it must catch, and let the whole rubric earn its trial again from a fresh directory.
+- *Check that a known-bad example is bad.* One "cannot be dragged" example could still be dragged; only the trial
+  showed it.

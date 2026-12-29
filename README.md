@@ -23,7 +23,9 @@ propose -> CUT-LIST -> build -> Tier-S screen -> Tier-B ABBA holdout -> MAP-Elit
 | `octave.multifidelity` | Niche-protected multi-fidelity successive halving: per-niche survivor guarantees, blow-up sanity filter, pre-build cut-list, Kendall-tau proxy-rank inversion diagnostics |
 | `octave.adapter` | `TargetAdapter` protocol, `CommandTargetAdapter` (any command, JSON stdout), `InMemoryTargetAdapter` |
 | `octave.engine` | `OctaveEngine`, the orchestrator |
-| `octave.cli` | `python3 -m octave init / check / run / status / rollback` |
+| `octave.goal` | [Plain-English goal](docs/ARCHITECTURE.md#13-goals-goalpy-counterspy) to a rubric you agree once: proves the rubric on known-bad examples, locks it by hash, climbs unattended, reports best against start on unseen inputs |
+| `octave.counters` | Exact instructions, cycles, energy and peak memory of a command or live process (macOS kernel counters, Linux `perf`) |
+| `octave.cli` | `python3 -m octave init / check / run / status / rollback / counts / goal` |
 
 ## Quick start
 
@@ -33,6 +35,18 @@ python3 -m octave run ./demo -n 25            # propose, gate, certify, promote
 python3 -m octave status ./demo               # champion, ledger counts, archive, promotion stack
 python3 -m octave rollback ./demo             # atomic revert to the previous champion
 python3 -m octave check kernel.src --flag=-O2 # run only the cut-list (exit 1 on violation)
+```
+
+Start from a sentence instead of a config:
+
+```bash
+python3 -m octave goal new ./g "make this faster without making it look worse"  # drafts goal.json, asks at most 5 questions
+python3 -m octave goal check ./g    # noise, known-bad examples, room to win; exit 1 until the rubric earns trust
+python3 -m octave goal agree ./g    # lock it: any later change to a rule, bound, example or judge file stops the climb
+python3 -m octave goal run ./g      # unattended, until a stop rule fires
+python3 -m octave goal report ./g   # best against start, side by side, on inputs the climb never used
+python3 -m octave goal next waits.json   # what to climb next: every wait in a person's day, ranked by the time it costs them
+python3 -m octave counts -- sort big.txt   # exact work done by one command
 ```
 
 Python API:

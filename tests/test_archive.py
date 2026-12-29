@@ -81,6 +81,7 @@ class FunnelTests(unittest.TestCase):
         self.assertNotEqual(h, holdout_seeds(8, 20, tune))
         taken = set(h[:5])
         self.assertFalse(set(holdout_seeds(7, 20, taken)) & taken)
+        self.assertFalse(set(holdout_seeds(7, 20, tune, test=1)) & set(h))  # every test gets fresh seeds
 
     def test_screen_direction_and_margin(self):
         self.assertTrue(tier_s_passes(10.0, 9.0, True, 0.0))
@@ -116,6 +117,27 @@ class FunnelTests(unittest.TestCase):
         hi = Funnel(FunnelConfig(n_blocks=8, relative=False), False).certify(lambda s: 10.0, lambda s: 11.0)
         self.assertAlmostEqual(lo.fitness, -9.0)
         self.assertAlmostEqual(hi.fitness, 11.0)
+
+    def sequential(self, **kw):
+        return Funnel(FunnelConfig(rule="sequential", min_effect=0.01, target_effect=0.02, sigma=0.005, **kw))
+
+    def test_sequential_rule_stops_early_and_uses_fresh_seeds(self):
+        f = self.sequential(budget=20)
+        win = f.certify(self.crn(10, 1.0), self.crn(10, 0.9), test=3)
+        self.assertEqual(win.verdict, KEEP)
+        self.assertLess(win.decision.n, 20)
+        self.assertEqual(f.certify(self.crn(10, 1.0), self.crn(10, 1.0), test=4).verdict, REJECT)
+        self.assertFalse(set(win.seeds) & set(f.certify(self.crn(10, 1.0), self.crn(10, 0.9), test=5).seeds))
+
+    def test_sequential_rule_refuses_when_the_error_budget_is_spent(self):
+        with self.assertRaisesRegex(ValueError, "error budget"):
+            self.sequential(budget=2).certify(lambda s: 1.0, lambda s: 0.5, test=2)
+        with self.assertRaises(ValueError):
+            Funnel(FunnelConfig(rule="hopeful")).certify(lambda s: 1.0, lambda s: 0.5)
+
+    def test_sequential_rule_never_keeps_on_a_zero_or_broken_champion(self):
+        self.assertEqual(self.sequential().certify(lambda s: 0.0, lambda s: 0.0).verdict, REJECT)
+        self.assertEqual(self.sequential().certify(lambda s: 1.0, lambda s: float("nan")).verdict, REJECT)
 
     def test_too_few_blocks_cannot_keep(self):
         f = Funnel(FunnelConfig(n_blocks=3, relative=False))
